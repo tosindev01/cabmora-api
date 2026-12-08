@@ -368,3 +368,95 @@ class BriefingChatResponse(BaseModel):
     images: list[AiVisualAttachmentDto] = Field(default_factory=list)
     new_clients: list[NewClientNotificationDto] = Field(default_factory=list)
     pending_messages: list[PendingClientMessageDto] = Field(default_factory=list)
+
+
+# ── Creator Team Management & Individual Project Settings ────────────────────
+
+
+class StudioTeamMemberDto(BaseModel):
+    id: str
+    first_name: str
+    last_name: str
+    full_name: str
+    email: str
+    role: Literal["coordinator", "admin", "creator", "customer"] = "coordinator"
+    status: Literal["active", "pending", "suspended"] = "active"
+    joined: str
+    avatar_url: str | None = None
+
+
+class StudioTeamMemberCreateRequest(BaseModel):
+    first_name: str = Field(min_length=1, max_length=120)
+    last_name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=255)
+    role: Literal["coordinator", "admin", "creator", "customer"] = "coordinator"
+
+
+class StudioTeamMemberCreateResponse(BaseModel):
+    member: StudioTeamMemberDto
+    invite_url: str
+
+
+class StudioTeamMemberUpdateRequest(BaseModel):
+    role: Literal["coordinator", "admin", "creator", "customer"] | None = None
+    status: Literal["active", "pending", "suspended"] | None = None
+
+
+class ProjectSettingsDto(BaseModel):
+    project_id: str
+    privacy_level: Literal[
+        "Private",
+        "Team Only",
+        "Client & Team Only",
+        "Password Protected",
+        "Public",
+    ] = "Client & Team Only"
+    access_password: str = ""
+    expiration_date: str = ""
+    disable_screenshots: bool = True
+    enable_watermarks: bool = True
+    allow_downloads: bool = True
+    download_quality: Literal["Original High-Res", "Web-Optimized (2K)", "Both"] = (
+        "Original High-Res"
+    )
+    pin_protected: bool = False
+    pin_code: str = ""
+    allow_commenting: bool = True
+    allow_proofing_notes: bool = True
+    require_client_auth: bool = True
+    allow_sharing: bool = True
+    allow_guest_reshare: bool = True
+    show_social_share: bool = False
+    assigned_team_member_ids: list[str] = Field(default_factory=list)
+
+
+class ProjectSettingsUpdateRequest(BaseModel):
+    privacy_level: Literal[
+        "Private",
+        "Team Only",
+        "Client & Team Only",
+        "Password Protected",
+        "Public",
+    ] = "Client & Team Only"
+    access_password: str = ""
+    expiration_date: str = ""
+    disable_screenshots: bool = True
+    enable_watermarks: bool = True
+    allow_downloads: bool = True
+    download_quality: Literal["Original High-Res", "Web-Optimized (2K)", "Both"] = (
+        "Original High-Res"
+    )
+    pin_protected: bool = False
+    pin_code: str = ""
+    allow_commenting: bool = True
+    allow_proofing_notes: bool = True
+    require_client_auth: bool = True
+    allow_sharing: bool = True
+    allow_guest_reshare: bool = True
+    show_social_share: bool = False
+    assigned_team_member_ids: list[str] = Field(default_factory=list)
+
+
+class CommunityFollowersResponse(BaseModel):
+    followers: list[CommunityFollowerDto]
+    followers_count: int

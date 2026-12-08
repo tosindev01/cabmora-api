@@ -64,6 +64,13 @@ from app.infrastructure.models.creator_studio import (  # noqa: F401
     PortfolioItemModel,
 )
 from app.infrastructure.models.collaboration import (  # noqa: F401
+    CommunityAutoFollowModel,
+    CommunityCollaborationModel,
+    CommunityCommentModel,
+    CommunityFollowerModel,
+    CommunityPostModel,
     ProjectCallModel,
+    ProjectSettingsModel,
     ProjectTaskModel,
+    StudioTeamMemberModel,
 )

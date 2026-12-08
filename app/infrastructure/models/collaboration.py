@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.domain.entities.collaboration import (
@@ -118,3 +118,125 @@ class ProjectCallModel(Base):
             reminder_sent_at=c.reminder_sent_at,
             created_at=c.created_at,
         )
+
+
+class StudioTeamMemberModel(Base):
+    __tablename__ = "studio_team_members"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    first_name: Mapped[str] = mapped_column(String(120))
+    last_name: Mapped[str] = mapped_column(String(120))
+    full_name: Mapped[str] = mapped_column(String(240))
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    role: Mapped[str] = mapped_column(String(32), default="coordinator", index=True)
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    joined: Mapped[str] = mapped_column(String(64), default="")
+    avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ProjectSettingsModel(Base):
+    __tablename__ = "project_settings"
+
+    project_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    privacy_level: Mapped[str] = mapped_column(String(64), default="Client & Team Only")
+    access_password: Mapped[str] = mapped_column(String(120), default="")
+    expiration_date: Mapped[str] = mapped_column(String(64), default="")
+    disable_screenshots: Mapped[bool] = mapped_column(Boolean, default=True)
+    enable_watermarks: Mapped[bool] = mapped_column(Boolean, default=True)
+    allow_downloads: Mapped[bool] = mapped_column(Boolean, default=True)
+    download_quality: Mapped[str] = mapped_column(String(64), default="Original High-Res")
+    pin_protected: Mapped[bool] = mapped_column(Boolean, default=False)
+    pin_code: Mapped[str] = mapped_column(String(32), default="")
+    allow_commenting: Mapped[bool] = mapped_column(Boolean, default=True)
+    allow_proofing_notes: Mapped[bool] = mapped_column(Boolean, default=True)
+    require_client_auth: Mapped[bool] = mapped_column(Boolean, default=True)
+    allow_sharing: Mapped[bool] = mapped_column(Boolean, default=True)
+    allow_guest_reshare: Mapped[bool] = mapped_column(Boolean, default=True)
+    show_social_share: Mapped[bool] = mapped_column(Boolean, default=False)
+    assigned_team_member_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CommunityPostModel(Base):
+    __tablename__ = "community_posts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    project_title: Mapped[str] = mapped_column(String(240))
+    project_type: Mapped[str] = mapped_column(String(80), default="Wedding")
+    client_name: Mapped[str] = mapped_column(String(200), default="Studio Client")
+    location: Mapped[str] = mapped_column(String(200), default="London, UK")
+    venue_distance_km: Mapped[float] = mapped_column(Float, default=12.0)
+    completed_date: Mapped[str] = mapped_column(String(120), default="Completed & Delivered")
+    deliverables_summary: Mapped[str] = mapped_column(String(300), default="")
+    creator_id: Mapped[str] = mapped_column(String(64), index=True)
+    creator_name: Mapped[str] = mapped_column(String(200))
+    creator_handle: Mapped[str] = mapped_column(String(120))
+    creator_specialization: Mapped[str] = mapped_column(String(240), default="")
+    creator_avatar: Mapped[str] = mapped_column(String(500), default="")
+    caption: Mapped[str] = mapped_column(Text, default="")
+    media_urls_json: Mapped[str] = mapped_column(Text, default="[]")
+    likes_count: Mapped[int] = mapped_column(Integer, default=0)
+    liked_by_me: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at_label: Mapped[str] = mapped_column(String(64), default="Just now")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CommunityCommentModel(Base):
+    __tablename__ = "community_comments"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    post_id: Mapped[str] = mapped_column(String(64), index=True)
+    author_name: Mapped[str] = mapped_column(String(200))
+    author_role: Mapped[str] = mapped_column(String(32), default="creator")
+    author_avatar: Mapped[str] = mapped_column(String(500), default="")
+    text: Mapped[str] = mapped_column(Text)
+    created_at_label: Mapped[str] = mapped_column(String(64), default="Just now")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CommunityFollowerModel(Base):
+    __tablename__ = "community_followers"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    creator_id: Mapped[str] = mapped_column(String(64), default="creator-sarah", index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    handle: Mapped[str] = mapped_column(String(120))
+    role: Mapped[str] = mapped_column(String(32), default="creator")
+    specialization: Mapped[str] = mapped_column(String(240), default="")
+    avatar: Mapped[str] = mapped_column(String(500), default="")
+    followed_at: Mapped[str] = mapped_column(String(64), default="Just now")
+    auto_followed_via_like: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CommunityAutoFollowModel(Base):
+    __tablename__ = "community_auto_follows"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    follower_user_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_creator_id: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CommunityCollaborationModel(Base):
+    __tablename__ = "community_collaborations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    post_id: Mapped[str] = mapped_column(String(64), index=True)
+    project_title: Mapped[str] = mapped_column(String(240))
+    requester_name: Mapped[str] = mapped_column(String(200))
+    requester_role: Mapped[str] = mapped_column(String(32), default="creator")
+    requester_avatar: Mapped[str] = mapped_column(String(500), default="")
+    target_creator_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_creator_name: Mapped[str] = mapped_column(String(200))
+    proposed_role: Mapped[str] = mapped_column(String(200))
+    proposed_date: Mapped[str] = mapped_column(String(100))
+    budget_or_split: Mapped[str] = mapped_column(String(140))
+    message: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    direction: Mapped[str] = mapped_column(String(32), default="incoming")
+    created_at_label: Mapped[str] = mapped_column(String(64), default="Just now")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
