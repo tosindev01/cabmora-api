@@ -275,6 +275,7 @@ def create_app() -> FastAPI:
     app.include_router(media_local.router, prefix="/api/v1")
     app.include_router(projects.router, prefix="/api/v1")
     app.include_router(enquiries_admin.router, prefix="/api/v1")
+    app.include_router(enquiries_admin.creator_router, prefix="/api/v1")
     app.include_router(billing.admin_router, prefix="/api/v1")
     app.include_router(billing.router, prefix="/api/v1")
     app.include_router(billing.webhook_router, prefix="/api/v1")

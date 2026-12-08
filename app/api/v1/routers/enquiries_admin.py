@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Query, status
 
 from app.api.deps import (
     CurrentAdminDep,
+    CurrentStaffDep,
     CurrentTeamDep,
     get_add_enquiry_note,
     get_confirm_consultation,
@@ -303,6 +304,219 @@ async def convert_enquiry(
         warning=result.warning,
         # An invite link is a credential; outside local the client's inbox is
         # the only place it appears.
+        invite_url=result.invite_url
+        if get_settings().environment == "local"
+        else None,
+    )
+
+
+# ── Creator Dashboard Client Bookings / Enquiries Pipeline ──────────────────
+# Mirrors /admin/enquiries with the exact same use cases, legal status rules,
+# diary availability, consultation confirmation, notes, and project conversion
+# so creators operate their bookings identically to administrators.
+
+creator_router = APIRouter(prefix="/creators/me/enquiries", tags=["creator: enquiries"])
+
+
+@creator_router.get("/availability", response_model=AvailabilityResponse)
+async def creator_availability(
+    _staff: CurrentStaffDep,
+    listing: ListAvailabilityDep,
+    start: datetime,
+    end: datetime,
+) -> AvailabilityResponse:
+    slots = await listing.execute(start=start, end=end)
+    return AvailabilityResponse(
+        start=start,
+        end=end,
+        booked=[
+            BookedSlotResponse(
+                consultation_id=slot.consultation.id,
+                enquiry_id=slot.enquiry_id,
+                client_name=slot.client_name,
+                event_type=slot.event_type,
+                starts_at=slot.consultation.starts_at,
+                ends_at=slot.consultation.ends_at,
+                duration_minutes=slot.consultation.duration_minutes,
+                meeting_url=slot.consultation.meeting_url,
+            )
+            for slot in slots
+        ],
+    )
+
+
+@creator_router.get("", response_model=Page[AdminEnquiryResponse])
+async def creator_list_enquiries(
+    _staff: CurrentStaffDep,
+    page: PaginationDep,
+    use_case: Annotated[ListEnquiries, Depends(get_list_enquiries)],
+    users: UserRepoDep,
+    status_filter: EnquiryStatus | None = Query(default=None, alias="status"),
+    assigned_to: UUID | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=255),
+) -> Page[AdminEnquiryResponse]:
+    result = await use_case.execute(
+        limit=page.limit,
+        offset=page.offset,
+        status=status_filter,
+        assigned_to=assigned_to,
+        search=q,
+    )
+    names = await _names_for(users, *result.items)
+    return Page[AdminEnquiryResponse](
+        items=[_to_response(e, names) for e in result.items],
+        total=result.total,
+        limit=result.limit,
+        offset=result.offset,
+    )
+
+
+@creator_router.get("/triage", response_model=EnquiryTriageResponse)
+async def creator_triage(
+    actor: CurrentStaffDep,
+    use_case: Annotated[TriageEnquiries, Depends(get_triage_enquiries)],
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> EnquiryTriageResponse:
+    result = await use_case.execute(actor=actor, limit=limit, offset=offset)
+    return EnquiryTriageResponse(
+        items=[
+            TriagedEnquiryResponse(
+                id=row.enquiry.id,
+                full_name=row.enquiry.full_name,
+                event_type=row.enquiry.event_type,
+                event_date=row.enquiry.event_date,
+                status=row.enquiry.status,
+                band=row.band,
+                days_until=row.days_until,
+                days_waiting=row.days_waiting,
+                assigned_to_name=row.owner_name,
+                needs_chasing=row.needs_chasing,
+                created_at=row.enquiry.created_at,
+            )
+            for row in result.items
+        ],
+        open_total=result.open_total,
+    )
+
+
+@creator_router.get("/{enquiry_id}", response_model=AdminEnquiryDetailResponse)
+async def creator_get_enquiry(
+    enquiry_id: UUID,
+    _staff: CurrentStaffDep,
+    use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
+    users: UserRepoDep,
+) -> AdminEnquiryDetailResponse:
+    detail = await use_case.execute(enquiry_id)
+    names = await _names_for(users, detail.enquiry)
+    return AdminEnquiryDetailResponse(
+        **_to_response(detail.enquiry, names).model_dump(),
+        events=[
+            EnquiryEventResponse.model_validate(e, from_attributes=True)
+            for e in detail.events
+        ],
+        consultations=[
+            ConsultationResponse.model_validate(c, from_attributes=True)
+            for c in detail.consultations
+        ],
+        existing_account=(
+            ExistingAccountResponse(
+                id=detail.existing_account.id,
+                first_name=detail.existing_account.first_name,
+                last_name=detail.existing_account.last_name,
+                role=detail.existing_account.role.value,
+                is_customer=detail.existing_account.role is UserRole.CUSTOMER,
+            )
+            if detail.existing_account
+            else None
+        ),
+    )
+
+
+@creator_router.patch("/{enquiry_id}", response_model=AdminEnquiryResponse)
+async def creator_update_enquiry(
+    enquiry_id: UUID,
+    body: EnquiryUpdateRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[UpdateEnquiry, Depends(get_update_enquiry)],
+    users: UserRepoDep,
+) -> AdminEnquiryResponse:
+    enquiry = await use_case.execute(
+        enquiry_id, actor, **body.model_dump(exclude_unset=True)
+    )
+    return _to_response(enquiry, await _names_for(users, enquiry))
+
+
+@creator_router.post(
+    "/{enquiry_id}/notes",
+    response_model=EnquiryEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def creator_add_note(
+    enquiry_id: UUID,
+    body: NoteRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[AddEnquiryNote, Depends(get_add_enquiry_note)],
+) -> EnquiryEventResponse:
+    event = await use_case.execute(enquiry_id, actor, body.body)
+    return EnquiryEventResponse.model_validate(event, from_attributes=True)
+
+
+@creator_router.post(
+    "/{enquiry_id}/consultations",
+    response_model=ConsultationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def creator_schedule_consultation(
+    enquiry_id: UUID,
+    body: ConsultationRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[ScheduleConsultation, Depends(get_schedule_consultation)],
+) -> ConsultationResponse:
+    consultation = await use_case.execute(
+        enquiry_id, actor, body.scheduled_at, body.duration_minutes, body.meeting_url
+    )
+    return ConsultationResponse.model_validate(consultation, from_attributes=True)
+
+
+@creator_router.post(
+    "/{enquiry_id}/consultations/{consultation_id}/confirm",
+    response_model=ConsultationResponse,
+)
+async def creator_confirm_consultation(
+    enquiry_id: UUID,
+    consultation_id: UUID,
+    body: ConfirmConsultationRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[ConfirmConsultation, Depends(get_confirm_consultation)],
+) -> ConsultationResponse:
+    consultation = await use_case.execute(
+        enquiry_id,
+        consultation_id,
+        actor,
+        scheduled_at=body.scheduled_at,
+        duration_minutes=body.duration_minutes,
+        meeting_url=body.meeting_url,
+    )
+    return ConsultationResponse.model_validate(consultation, from_attributes=True)
+
+
+@creator_router.post(
+    "/{enquiry_id}/convert",
+    response_model=ConversionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def creator_convert_enquiry(
+    enquiry_id: UUID,
+    body: ConvertRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[ConvertEnquiry, Depends(get_convert_enquiry)],
+) -> ConversionResponse:
+    result = await use_case.execute(enquiry_id, actor, **body.model_dump())
+    return ConversionResponse(
+        project_id=result.project.id,
+        customer_id=result.customer.id if result.customer else None,
+        warning=result.warning,
         invite_url=result.invite_url
         if get_settings().environment == "local"
         else None,
