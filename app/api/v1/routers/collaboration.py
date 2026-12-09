@@ -1257,296 +1257,18 @@ async def mark_thread_read(
 # ── Community Endpoints (Persisted in Postgres) ─────────────────────────────
 
 
-async def _ensure_community_seeded(session: AsyncSession) -> None:
-    # No mock auto-seeding: community feed shows only real posts persisted in Postgres.
-    return
-    existing_post = await session.scalar(select(CommunityPostModel.id).limit(1))
-    if existing_post is not None:
-        return
-
-    now = datetime.now(timezone.utc)
-    seed_posts = [
-        CommunityPostModel(
-            id="post-100",
-            project_id="comp-200",
-            project_title="Afrobeats Global Anthem — 4K Cinema Music Video",
-            project_type="Commercial",
-            client_name="Atlantic Records UK",
-            location="Lagos, Nigeria",
-            venue_distance_km=14.2,
-            completed_date="Completed & Delivered • 2h ago",
-            deliverables_summary="4K Anamorphic Master Cut (03:45) + 12 Social Teasers",
-            creator_id="creator-klemzy",
-            creator_name="Klemzy Films",
-            creator_handle="@klemzy_films",
-            creator_specialization="Lead Music Video Director & RED V-Raptor Cinematographer",
-            creator_avatar="https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150&h=150&fit=crop",
-            caption="On set for a new music video 🎬 Completed and delivered our 4K anamorphic master cut on time. Open to collaborating with colorists, drone pilots, and record labels!",
-            media_urls_json=json.dumps([
-                "https://images.unsplash.com/photo-1574717024653-61fd2cf4d44d?w=1000&h=650&fit=crop",
-            ]),
-            likes_count=243,
-            liked_by_me=True,
-            created_at_label="2h ago",
-            created_at=now - timedelta(hours=2),
-        ),
-        CommunityPostModel(
-            id="post-100b",
-            project_id="comp-201",
-            project_title="Golden Sunset Architectural & Editorial Campaign",
-            project_type="Editorial",
-            client_name="Eko Luxury Resorts",
-            location="Lagos, Nigeria",
-            venue_distance_km=8.5,
-            completed_date="Completed & Delivered • 3h ago",
-            deliverables_summary="65 Medium-Format Sunset Plates + Architectural Lookbook",
-            creator_id="creator-grace",
-            creator_name="Grace Visuals",
-            creator_handle="@grace_visuals",
-            creator_specialization="Luxury Editorial & Architectural Sunset Photographer",
-            creator_avatar="https://images.unsplash.com/photo-1531123897727-8f129e1688ce?w=150&h=150&fit=crop",
-            caption="Golden hour skyline and editorial portraits wrapped & delivered for Eko Luxury Resorts ✨ Ready for destination shoots across Lagos, London, and Milan.",
-            media_urls_json=json.dumps([
-                "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1000&h=650&fit=crop",
-            ]),
-            likes_count=189,
-            liked_by_me=False,
-            created_at_label="3h ago",
-            created_at=now - timedelta(hours=3),
-        ),
-        CommunityPostModel(
-            id="post-101",
-            project_id="4",
-            project_title="Johnson Family Portraits — Central Park Golden Hour",
-            project_type="Portrait",
-            client_name="Mark & Sarah Johnson",
-            location="Central Park, New York, NY",
-            venue_distance_km=12.6,
-            completed_date="Completed & Delivered • Jan 25, 2026",
-            deliverables_summary="85 Color-Corrected Medium Format Portraits + Archival Linen Album",
-            creator_id="creator-sarah",
-            creator_name="Sarah Cabmora",
-            creator_handle="@sarahcabmora_studio",
-            creator_specialization="Lead Editorial & Destination Wedding Photographer",
-            creator_avatar="https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&h=150&fit=crop",
-            caption="Thrilled to share our completed delivery for the Johnson Family in Central Park! Shot entirely during a 45-minute golden hour window on 50mm f/1.2 glass with custom Kodak Portra 400 emulation. Open to collaborating with NYC & European filmmakers on upcoming autumn commissions!",
-            media_urls_json=json.dumps([
-                "https://images.unsplash.com/photo-1609220136736-443140cffec6?w=900&h=600&fit=crop",
-                "https://images.unsplash.com/photo-1511285560929-80b456fea0bc?w=900&h=600&fit=crop",
-            ]),
-            likes_count=48,
-            liked_by_me=False,
-            created_at_label="5h ago",
-            created_at=now - timedelta(hours=5),
-        ),
-        CommunityPostModel(
-            id="post-102",
-            project_id="comp-202",
-            project_title="Villa Balbianello Architectural & Bridal Film",
-            project_type="Wedding",
-            client_name="Sterling Luxury Events",
-            location="Lake Como, Italy",
-            venue_distance_km=28.5,
-            completed_date="Completed & Delivered • Oct 18, 2025",
-            deliverables_summary="12-Min 4K ProRes Master Film + 320 Medium-Format Stills",
-            creator_id="creator-marcus",
-            creator_name="Marcus Chang",
-            creator_handle="@marcuschang_cinema",
-            creator_specialization="Lead 4K Aerial Cinematographer & DaVinci Colorist",
-            creator_avatar="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&h=150&fit=crop",
-            caption="Completed our final 4K ProRes delivery from Villa Balbianello! Looking to collaborate with lead still photographers who need dedicated aerial cinema and live color grading on European destination shoots.",
-            media_urls_json=json.dumps([
-                "https://images.unsplash.com/photo-1519741497674-611481863552?w=900&h=600&fit=crop",
-                "https://images.unsplash.com/photo-1469334031218-e382a71b716b?w=900&h=600&fit=crop",
-            ]),
-            likes_count=74,
-            liked_by_me=False,
-            created_at_label="6h ago",
-            created_at=now - timedelta(hours=6),
-        ),
-        CommunityPostModel(
-            id="post-103",
-            project_id="comp-203",
-            project_title="Maison Lumière Haute Couture Runway Finale",
-            project_type="Editorial",
-            client_name="Maison Lumière Paris",
-            location="Place Vendôme, Paris, France",
-            venue_distance_km=9.4,
-            completed_date="Completed & Delivered • Oct 10, 2025",
-            deliverables_summary="120 Retouched Press Plates + Backstage Documentary Cut",
-            creator_id="creator-lucas",
-            creator_name="Lucas Sterling",
-            creator_handle="@sterling_editorial",
-            creator_specialization="Haute Couture & Commercial Fashion Photographer",
-            creator_avatar="https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&h=150&fit=crop",
-            caption="Wrapped and delivered our Paris Fashion Week editorial commission for Maison Lumière. Always excited to team up with lighting directors, retouchers, and brand clients for winter lookbooks!",
-            media_urls_json=json.dumps([
-                "https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?w=900&h=600&fit=crop",
-                "https://images.unsplash.com/photo-1523381294911-8d3cead13475?w=900&h=600&fit=crop",
-            ]),
-            likes_count=62,
-            liked_by_me=False,
-            created_at_label="1d ago",
-            created_at=now - timedelta(days=1),
-        ),
-    ]
-    seed_comments = [
-        CommunityCommentModel(
-            id="cm-100a",
-            post_id="post-100",
-            author_name="Grace Visuals",
-            author_role="creator",
-            author_avatar="https://images.unsplash.com/photo-1531123897727-8f129e1688ce?w=150&h=150&fit=crop",
-            text="The anamorphic flare and cinema rig setup look unreal! Let's collaborate on the London leg.",
-            created_at_label="45m ago",
-            created_at=now - timedelta(minutes=45),
-        ),
-        CommunityCommentModel(
-            id="cm-100b",
-            post_id="post-100",
-            author_name="Elena Vance",
-            author_role="client",
-            author_avatar="https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&h=150&fit=crop",
-            text="Incredible lighting depth — sending a booking inquiry for our summer campaign reel.",
-            created_at_label="20m ago",
-            created_at=now - timedelta(minutes=20),
-        ),
-        CommunityCommentModel(
-            id="cm-100c",
-            post_id="post-100b",
-            author_name="Lens Pro",
-            author_role="creator",
-            author_avatar="https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&h=150&fit=crop",
-            text="That dynamic range in the sunset sky is pure gold!",
-            created_at_label="1h ago",
-            created_at=now - timedelta(hours=1),
-        ),
-        CommunityCommentModel(
-            id="cm-1",
-            post_id="post-101",
-            author_name="Marcus Chang",
-            author_role="creator",
-            author_avatar="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&h=150&fit=crop",
-            text="The skin tone roll-off in the highlights is extraordinary! Sent a collaboration request for our Lake Como date.",
-            created_at_label="1h ago",
-            created_at=now - timedelta(hours=1),
-        ),
-        CommunityCommentModel(
-            id="cm-2",
-            post_id="post-101",
-            author_name="Elena Vance",
-            author_role="client",
-            author_avatar="https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&h=150&fit=crop",
-            text="Love the warmth and editorial framing — we want this exact mood for our Paris SS26 campaign!",
-            created_at_label="35m ago",
-            created_at=now - timedelta(minutes=35),
-        ),
-        CommunityCommentModel(
-            id="cm-3",
-            post_id="post-102",
-            author_name="Clara Mercer",
-            author_role="client",
-            author_avatar="https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&h=150&fit=crop",
-            text="The drone perspective over the lake water is breathtaking!",
-            created_at_label="3h ago",
-            created_at=now - timedelta(hours=3),
-        ),
-    ]
-    seed_followers = [
-        CommunityFollowerModel(
-            id="fol-1",
-            creator_id="creator-sarah",
-            name="Elena Vance",
-            handle="@elenavance_paris",
-            role="client",
-            specialization="Creative Director • Vance Models Paris",
-            avatar="https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&h=150&fit=crop",
-            followed_at="2 hours ago",
-            auto_followed_via_like=True,
-            created_at=now - timedelta(hours=2),
-        ),
-        CommunityFollowerModel(
-            id="fol-2",
-            creator_id="creator-sarah",
-            name="Marcus Chang",
-            handle="@marcuschang_cinema",
-            role="creator",
-            specialization="4K Aerial Cinematographer & Colorist",
-            avatar="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&h=150&fit=crop",
-            followed_at="Yesterday",
-            auto_followed_via_like=True,
-            created_at=now - timedelta(days=1),
-        ),
-        CommunityFollowerModel(
-            id="fol-3",
-            creator_id="creator-sarah",
-            name="Clara & Julian Mercer",
-            handle="@atelier_mercer",
-            role="client",
-            specialization="Luxury Destination Wedding Clients • Lake Como",
-            avatar="https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&h=150&fit=crop",
-            followed_at="2 days ago",
-            auto_followed_via_like=True,
-            created_at=now - timedelta(days=2),
-        ),
-        CommunityFollowerModel(
-            id="fol-4",
-            creator_id="creator-sarah",
-            name="Lucas Sterling",
-            handle="@sterling_editorial",
-            role="creator",
-            specialization="Haute Couture & Runway Photographer • Milan",
-            avatar="https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&h=150&fit=crop",
-            followed_at="4 days ago",
-            auto_followed_via_like=False,
-            created_at=now - timedelta(days=4),
-        ),
-    ]
-    seed_collabs = [
-        CommunityCollaborationModel(
-            id="col-1",
-            post_id="post-101",
-            project_title="Lake Como Destination Wedding — Hybrid Production",
-            requester_name="Marcus Chang",
-            requester_role="creator",
-            requester_avatar="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&h=150&fit=crop",
-            target_creator_id="creator-sarah",
-            target_creator_name="Sarah Cabmora",
-            proposed_role="Co-Lead 4K Drone & Steadicam Operator",
-            proposed_date="Oct 28, 2025",
-            budget_or_split="$2,200 Day Rate / 35% Cinema Split",
-            message="Saw your completed Central Park & Tuscany work in Community! I have Inspire 3 RAW drone clearance in Como and would love to collaborate on your Oct 28 wedding.",
-            status="pending",
-            direction="incoming",
-            created_at_label="42 mins ago",
-            created_at=now - timedelta(minutes=42),
-        ),
-        CommunityCollaborationModel(
-            id="col-2",
-            post_id="post-101",
-            project_title="Vogue Italia Bridal Supplement Shoot",
-            requester_name="Elena Vance (Client)",
-            requester_role="client",
-            requester_avatar="https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&h=150&fit=crop",
-            target_creator_id="creator-sarah",
-            target_creator_name="Sarah Cabmora",
-            proposed_role="Lead Campaign Photographer + Marcus Chang (Video)",
-            proposed_date="Nov 19, 2025",
-            budget_or_split="$9,500 Full Production Package",
-            message="After seeing your completed job in the Community feed, we want to book a joint collaboration with you for our November Milan/Paris supplement.",
-            status="pending",
-            direction="incoming",
-            created_at_label="3 hours ago",
-            created_at=now - timedelta(hours=3),
-        ),
-    ]
-    session.add_all(seed_posts + seed_comments + seed_followers + seed_collabs)
-    await session.commit()
+async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) -> str:
+    if not avatar_key or storage is None:
+        return ""
+    try:
+        return await storage.presign_download(key=avatar_key, expires_in=900)
+    except Exception:
+        return ""
 
 
-async def _load_community_feed(session: AsyncSession) -> CommunityFeedResponse:
-    await _ensure_community_seeded(session)
-
+async def _load_community_feed(
+    session: AsyncSession, storage: MediaStorage | None = None
+) -> CommunityFeedResponse:
     post_rows = list(
         await session.scalars(
             select(CommunityPostModel).order_by(CommunityPostModel.created_at.desc())
@@ -1570,6 +1292,19 @@ async def _load_community_feed(session: AsyncSession) -> CommunityFeedResponse:
         )
     )
     auto_follow_rows = list(await session.scalars(select(CommunityAutoFollowModel)))
+
+    # Refresh live user avatars from UserModel + storage so profile avatar updates sync in real time.
+    creator_ids = {p.creator_id for p in post_rows if p.creator_id}
+    live_avatars: dict[str, str] = {}
+    if creator_ids and storage is not None:
+        user_rows = list(
+            await session.scalars(select(UserModel).where(UserModel.id.in_(creator_ids)))
+        )
+        for u in user_rows:
+            if u.avatar_key:
+                url = await _resolve_avatar(u.avatar_key, storage)
+                if url:
+                    live_avatars[u.id] = url
 
     comments_by_post: dict[str, list[CommunityCommentDto]] = {}
     for cm in comment_rows:
@@ -1605,7 +1340,7 @@ async def _load_community_feed(session: AsyncSession) -> CommunityFeedResponse:
                 creator_name=p.creator_name,
                 creator_handle=p.creator_handle,
                 creator_specialization=p.creator_specialization,
-                creator_avatar=p.creator_avatar,
+                creator_avatar=live_avatars.get(p.creator_id, p.creator_avatar),
                 caption=p.caption,
                 media_urls=media_urls,
                 likes_count=p.likes_count,
@@ -1668,29 +1403,22 @@ async def _load_community_feed(session: AsyncSession) -> CommunityFeedResponse:
 @router.get("/community/feed", response_model=CommunityFeedResponse)
 async def get_community_feed(
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
-    return await _load_community_feed(session)
+    return await _load_community_feed(session, storage)
 
 
 @router.get("/community/followers", response_model=CommunityFollowersResponse)
 async def get_community_followers(
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFollowersResponse:
     """Public/profile followers list ONLY — outgoing following list is never returned."""
-    feed = await _load_community_feed(session)
+    feed = await _load_community_feed(session, storage)
     return CommunityFollowersResponse(
         followers=feed.followers,
         followers_count=feed.followers_count,
     )
-
-
-async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) -> str:
-    if not avatar_key or storage is None:
-        return ""
-    try:
-        return await storage.presign_download(key=avatar_key, expires_in=900)
-    except Exception:
-        return ""
 
 
 @router.post(
@@ -1704,7 +1432,6 @@ async def share_completed_job_to_community(
     session: Annotated[AsyncSession, Depends(get_session)],
     storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
-    await _ensure_community_seeded(session)
     creator_name = actor.full_name or actor.email
     handle = f"@{(actor.first_name or 'creator').lower()}"
     avatar_url = await _resolve_avatar(actor.avatar_key, storage)
@@ -1732,7 +1459,7 @@ async def share_completed_job_to_community(
     )
     session.add(new_post)
     await session.commit()
-    return await _load_community_feed(session)
+    return await _load_community_feed(session, storage)
 
 
 @router.post("/community/posts/{post_id}/like", response_model=CommunityFeedResponse)
@@ -1740,9 +1467,9 @@ async def toggle_like_community_post(
     post_id: str,
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
     """First like on a creator's post automatically follows that creator in Postgres."""
-    await _ensure_community_seeded(session)
     post = await session.get(CommunityPostModel, post_id)
     if post is not None:
         if not post.liked_by_me:
@@ -1764,11 +1491,27 @@ async def toggle_like_community_post(
                         created_at=now,
                     )
                 )
+                if str(actor.id) != post.creator_id:
+                    avatar_url = await _resolve_avatar(actor.avatar_key, storage)
+                    session.add(
+                        CommunityFollowerModel(
+                            id=f"fol-{uuid4().hex[:10]}",
+                            creator_id=post.creator_id,
+                            name=actor.full_name or actor.email,
+                            handle=f"@{(actor.first_name or 'member').lower()}",
+                            role="client" if actor.role is UserRole.CUSTOMER else "creator",
+                            specialization="Cabmora Client" if actor.role is UserRole.CUSTOMER else "Cabmora Creator",
+                            avatar=avatar_url,
+                            followed_at="Just now",
+                            auto_followed_via_like=True,
+                            created_at=now,
+                        )
+                    )
         else:
             post.liked_by_me = False
             post.likes_count = max(0, post.likes_count - 1)
         await session.commit()
-    return await _load_community_feed(session)
+    return await _load_community_feed(session, storage)
 
 
 @router.post("/community/posts/{post_id}/comments", response_model=CommunityFeedResponse)
@@ -1779,7 +1522,6 @@ async def comment_on_community_post(
     session: Annotated[AsyncSession, Depends(get_session)],
     storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
-    await _ensure_community_seeded(session)
     post = await session.get(CommunityPostModel, post_id)
     if post is not None:
         avatar_url = await _resolve_avatar(actor.avatar_key, storage)
@@ -1796,7 +1538,7 @@ async def comment_on_community_post(
             )
         )
         await session.commit()
-    return await _load_community_feed(session)
+    return await _load_community_feed(session, storage)
 
 
 @router.post("/community/collaborations", response_model=CommunityFeedResponse)
@@ -1806,7 +1548,6 @@ async def request_community_collaboration(
     session: Annotated[AsyncSession, Depends(get_session)],
     storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
-    await _ensure_community_seeded(session)
     avatar_url = await _resolve_avatar(actor.avatar_key, storage)
     session.add(
         CommunityCollaborationModel(
@@ -1829,7 +1570,7 @@ async def request_community_collaboration(
         )
     )
     await session.commit()
-    return await _load_community_feed(session)
+    return await _load_community_feed(session, storage)
 
 
 @router.post(
@@ -1841,76 +1582,16 @@ async def respond_community_collaboration(
     body: CommunityCollaborationRespondRequest,
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
-    await _ensure_community_seeded(session)
     col = await session.get(CommunityCollaborationModel, collab_id)
     if col is not None:
         col.status = "accepted" if body.action == "accept" else "declined"
         await session.commit()
-    return await _load_community_feed(session)
+    return await _load_community_feed(session, storage)
 
 
 # ── Creator Studio Team Management Endpoints (Postgres) ─────────────────────
-
-
-async def _ensure_team_seeded(session: AsyncSession) -> None:
-    # No mock auto-seeding: studio team shows only real team members persisted in Postgres.
-    return
-    existing = await session.scalar(select(StudioTeamMemberModel.id).limit(1))
-    if existing is not None:
-        return
-    now = datetime.now(timezone.utc)
-    session.add_all([
-        StudioTeamMemberModel(
-            id="tm-1",
-            owner_id=None,
-            first_name="Blessing",
-            last_name="Babade",
-            full_name="Blessing Babade",
-            email="babadeblessing49@gmail.com",
-            role="coordinator",
-            status="active",
-            joined="24 Oct 2026",
-            created_at=now - timedelta(days=4),
-        ),
-        StudioTeamMemberModel(
-            id="tm-2",
-            owner_id=None,
-            first_name="Precious",
-            last_name="Oreva",
-            full_name="Precious Oreva",
-            email="preciousoreva34@gmail.com",
-            role="coordinator",
-            status="active",
-            joined="13 Oct 2026",
-            created_at=now - timedelta(days=3),
-        ),
-        StudioTeamMemberModel(
-            id="tm-3",
-            owner_id=None,
-            first_name="Ajayi",
-            last_name="Adeoye",
-            full_name="Ajayi Adeoye",
-            email="clemzivibes@gmail.com",
-            role="coordinator",
-            status="active",
-            joined="3 Oct 2026",
-            created_at=now - timedelta(days=2),
-        ),
-        StudioTeamMemberModel(
-            id="tm-4",
-            owner_id=None,
-            first_name="Taiwo",
-            last_name="Kehinde",
-            full_name="Taiwo Kehinde",
-            email="taiwo@cabmora.com",
-            role="admin",
-            status="active",
-            joined="2 Sept 2026",
-            created_at=now - timedelta(days=1),
-        ),
-    ])
-    await session.commit()
 
 
 def _team_row_to_dto(row: StudioTeamMemberModel) -> StudioTeamMemberDto:
@@ -1934,7 +1615,6 @@ async def list_creator_team_members(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[StudioTeamMemberDto]:
-    await _ensure_team_seeded(session)
     rows = list(
         await session.scalars(
             select(StudioTeamMemberModel).order_by(StudioTeamMemberModel.created_at.desc())
@@ -1953,7 +1633,6 @@ async def add_creator_team_member(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> StudioTeamMemberCreateResponse:
-    await _ensure_team_seeded(session)
     now = datetime.now(timezone.utc)
     fn = body.first_name.strip()
     ln = body.last_name.strip()
@@ -1983,7 +1662,6 @@ async def update_creator_team_member(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> StudioTeamMemberDto:
-    await _ensure_team_seeded(session)
     row = await session.get(StudioTeamMemberModel, member_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Team member not found")

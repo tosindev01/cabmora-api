@@ -167,8 +167,8 @@ class CommunityPostModel(Base):
     project_title: Mapped[str] = mapped_column(String(240))
     project_type: Mapped[str] = mapped_column(String(80), default="Wedding")
     client_name: Mapped[str] = mapped_column(String(200), default="Studio Client")
-    location: Mapped[str] = mapped_column(String(200), default="London, UK")
-    venue_distance_km: Mapped[float] = mapped_column(Float, default=12.0)
+    location: Mapped[str] = mapped_column(String(200), default="")
+    venue_distance_km: Mapped[float] = mapped_column(Float, default=0.0)
     completed_date: Mapped[str] = mapped_column(String(120), default="Completed & Delivered")
     deliverables_summary: Mapped[str] = mapped_column(String(300), default="")
     creator_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -201,7 +201,7 @@ class CommunityFollowerModel(Base):
     __tablename__ = "community_followers"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    creator_id: Mapped[str] = mapped_column(String(64), default="creator-sarah", index=True)
+    creator_id: Mapped[str] = mapped_column(String(64), default="", index=True)
     name: Mapped[str] = mapped_column(String(200))
     handle: Mapped[str] = mapped_column(String(120))
     role: Mapped[str] = mapped_column(String(32), default="creator")
