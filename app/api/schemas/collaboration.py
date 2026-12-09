@@ -489,3 +489,19 @@ class DirectMessageThreadDto(BaseModel):
 class DirectMessageSendRequest(BaseModel):
     body: str = Field(min_length=1, max_length=4000)
     attachment_url: str | None = Field(default=None, max_length=500)
+
+
+class ProjectLogisticsResponse(BaseModel):
+    project_id: str
+    project_title: str
+    location: str
+    studio_base: str
+    venue_distance_km: float
+    venue_travel_time: str
+    event_date_iso: str | None = None
+    deadline_iso: str | None = None
+    hours_remaining: float | None = None
+    days_until_shoot: int | None = None
+    deadline_level: Literal["critical", "warning", "on_track", "completed", "none"] = "none"
+    deadline_warning: str = ""
+    weather: NextProjectWeatherDto | None = None
