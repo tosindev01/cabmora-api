@@ -240,3 +240,36 @@ class CommunityCollaborationModel(Base):
     direction: Mapped[str] = mapped_column(String(32), default="incoming")
     created_at_label: Mapped[str] = mapped_column(String(64), default="Just now")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DirectMessageModel(Base):
+    __tablename__ = "direct_messages"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    project_title: Mapped[str] = mapped_column(String(240), default="")
+    customer_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    customer_name: Mapped[str] = mapped_column(String(200), default="")
+    customer_email: Mapped[str] = mapped_column(String(255), default="")
+    sender_id: Mapped[str] = mapped_column(String(64), index=True)
+    sender_role: Mapped[str] = mapped_column(String(32), default="customer")
+    sender_name: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text)
+    attachment_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    read_by_creator: Mapped[bool] = mapped_column(Boolean, default=False)
+    read_by_customer: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class CreatorReferralModel(Base):
+    __tablename__ = "creator_referrals"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    creator_id: Mapped[str] = mapped_column(String(64), index=True)
+    referred_name: Mapped[str] = mapped_column(String(200))
+    referred_email: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(32), default="creator")
+    status: Mapped[str] = mapped_column(String(64), default="Invited")
+    reward_amount: Mapped[int] = mapped_column(Integer, default=350)
+    bonus_storage_gb: Mapped[int] = mapped_column(Integer, default=250)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

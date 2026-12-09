@@ -263,6 +263,7 @@ def create_app() -> FastAPI:
     app.include_router(enquiries.router, prefix="/api/v1")
     app.include_router(admin.router, prefix="/api/v1")
     app.include_router(projects.admin_router, prefix="/api/v1")
+    app.include_router(projects.creator_router, prefix="/api/v1")
     app.include_router(media.router, prefix="/api/v1")
     app.include_router(media.assets_router, prefix="/api/v1")
     app.include_router(media.folders_router, prefix="/api/v1")

@@ -113,15 +113,9 @@ class ConvertEnquiry:
         project = await self._create_project.execute(
             actor_id=actor.id,
             title=title,
-            # BOOKED, not the DRAFT a project normally starts in. A draft is a
-            # project being written and is invisible to the client by design —
-            # but a converted enquiry is work that has been discussed, quoted
-            # and won, and the client who just agreed to it should find it
-            # waiting rather than nothing at all. Leaving it draft made
-            # "move the stage" a step somebody had to remember in order for
-            # the customer to see their own project.
             stage=ProjectStage.BOOKED,
             customer_id=customer.id if customer else None,
+            creator_id=actor.id if actor.role is UserRole.CREATOR else None,
             event_type=event_type or enquiry.event_type,
             # Confirmed at conversion, falling back to whatever the lead
             # already holds. Both travel with it, so the dates agreed on the

@@ -20,6 +20,7 @@ from app.core.config import get_settings
 from app.api.deps import (
     CurrentActiveUserDep,
     CurrentAdminDep,
+    CurrentStaffDep,
     CurrentTeamDep,
     get_approve_project,
     get_change_project_stage,
@@ -34,6 +35,8 @@ from app.api.deps import (
     ProjectRepoDep,
     UserRepoDep,
 )
+from app.domain.entities.user import UserRole
+from pydantic import BaseModel
 from app.api.schemas.page import Page
 from app.api.schemas.project import (
     ProjectMembersRequest,
@@ -63,7 +66,14 @@ from app.domain.entities.project import Project, ProjectStage
 from app.domain.entities.user import User
 
 admin_router = APIRouter(prefix="/admin/projects", tags=["admin: projects"])
+creator_router = APIRouter(prefix="/creators/me/projects", tags=["creator: projects"])
 router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+class CustomerOptionResponse(BaseModel):
+    id: UUID
+    full_name: str
+    email: str
 
 
 #: Fields the entity does not carry — computed or looked up at response time.
@@ -385,4 +395,100 @@ async def approve_project(
     would need that endpoint to stop being manager-only.
     """
     project = await use_case.execute(project_id, user)
+    return _to_response(project, await _names_for(users, project))
+
+
+# --- Creator --------------------------------------------------------------
+
+
+@creator_router.get("/customers", response_model=list[CustomerOptionResponse])
+async def creator_list_customers(
+    _actor: CurrentStaffDep,
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> list[CustomerOptionResponse]:
+    """Registered customer accounts the creator can attach to a new project."""
+    customers = await users.list_all(limit=100, offset=0, role=UserRole.CUSTOMER)
+    return [
+        CustomerOptionResponse(id=u.id, full_name=u.full_name, email=u.email)
+        for u in customers
+    ]
+
+
+@creator_router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+async def creator_create_project(
+    body: ProjectCreateRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[CreateProject, Depends(get_create_project)],
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> ProjectResponse:
+    payload = body.model_dump()
+    if actor.role is UserRole.CREATOR and payload.get("creator_id") is None:
+        payload["creator_id"] = actor.id
+    project = await use_case.execute(actor_id=actor.id, **payload)
+    return _to_response(project, await _names_for(users, project))
+
+
+@creator_router.get("", response_model=Page[ProjectResponse])
+async def creator_list_projects(
+    actor: CurrentStaffDep,
+    page: PaginationDep,
+    use_case: Annotated[ListProjects, Depends(get_list_projects)],
+    summarise: Annotated[SummariseProjects, Depends(get_summarise_projects)],
+    stage: ProjectStage | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=255),
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> Page[ProjectResponse]:
+    result = await use_case.execute(
+        actor,
+        limit=page.limit,
+        offset=page.offset,
+        stage=stage,
+        search=q,
+    )
+    names = await _names_for(users, *result.items)
+    summaries = await summarise.execute([p.id for p in result.items])
+    return Page[ProjectResponse](
+        items=[_to_response(p, names, summaries.get(p.id)) for p in result.items],
+        total=result.total,
+        limit=result.limit,
+        offset=result.offset,
+    )
+
+
+@creator_router.get("/{project_id}", response_model=ProjectDetailResponse)
+async def creator_get_project(
+    project_id: UUID,
+    actor: CurrentStaffDep,
+    use_case: Annotated[GetProject, Depends(get_get_project)],
+    summarise: Annotated[SummariseProjects, Depends(get_summarise_projects)],
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> ProjectDetailResponse:
+    project, events = await use_case.execute(project_id, actor)
+    names = await _names_for(users, project)
+    summaries = await summarise.execute([project.id])
+    return _detail(project, names, events, summaries.get(project.id))
+
+
+@creator_router.patch("/{project_id}", response_model=ProjectResponse)
+async def creator_update_project(
+    project_id: UUID,
+    body: ProjectUpdateRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[UpdateProject, Depends(get_update_project)],
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> ProjectResponse:
+    changes = body.model_dump(exclude_unset=True)
+    project = await use_case.execute(project_id, actor, changes)
+    return _to_response(project, await _names_for(users, project))
+
+
+@creator_router.post("/{project_id}/stage", response_model=ProjectResponse)
+async def creator_change_stage(
+    project_id: UUID,
+    body: ProjectStageRequest,
+    actor: CurrentStaffDep,
+    use_case: Annotated[ChangeProjectStage, Depends(get_change_project_stage)],
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> ProjectResponse:
+    project = await use_case.execute(project_id, actor, body.stage)
     return _to_response(project, await _names_for(users, project))

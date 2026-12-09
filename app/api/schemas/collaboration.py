@@ -460,3 +460,32 @@ class ProjectSettingsUpdateRequest(BaseModel):
 class CommunityFollowersResponse(BaseModel):
     followers: list[CommunityFollowerDto]
     followers_count: int
+
+
+class DirectMessageItemDto(BaseModel):
+    id: str
+    project_id: str
+    sender_id: str
+    sender_role: Literal["customer", "creator", "admin"]
+    sender_name: str
+    body: str
+    attachment_url: str | None = None
+    created_at: str
+
+
+class DirectMessageThreadDto(BaseModel):
+    project_id: str
+    project_title: str
+    client_id: str | None = None
+    client_name: str
+    client_email: str
+    stage: str = "booked"
+    unread_count: int = 0
+    last_message_preview: str = ""
+    last_message_at: str | None = None
+    messages: list[DirectMessageItemDto] = Field(default_factory=list)
+
+
+class DirectMessageSendRequest(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+    attachment_url: str | None = Field(default=None, max_length=500)

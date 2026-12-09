@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -21,6 +21,7 @@ from app.api.deps import (
     get_update_project_task,
 )
 from app.core.config import get_settings
+from app.domain.entities.user import UserRole
 from app.infrastructure.database import get_session
 from app.infrastructure.models.collaboration import (
     CommunityAutoFollowModel,
@@ -28,9 +29,14 @@ from app.infrastructure.models.collaboration import (
     CommunityCommentModel,
     CommunityFollowerModel,
     CommunityPostModel,
+    CreatorReferralModel,
+    DirectMessageModel,
     ProjectSettingsModel,
     StudioTeamMemberModel,
 )
+from app.infrastructure.models.enquiry import EnquiryModel
+from app.infrastructure.models.project import ProjectModel
+from app.infrastructure.models.user import UserModel
 from app.api.schemas.collaboration import (
     AiGeneratedInvoiceDto,
     AiGenerateInvoiceRequest,
@@ -57,6 +63,9 @@ from app.api.schemas.collaboration import (
     CreatorReferralEntryDto,
     CreatorReferralInviteRequest,
     CreatorReferralSummaryDto,
+    DirectMessageItemDto,
+    DirectMessageSendRequest,
+    DirectMessageThreadDto,
     NewClientNotificationDto,
     NextProjectWeatherDto,
     PendingClientMessageDto,
@@ -89,191 +98,103 @@ from app.domain.entities.collaboration import ProjectTask
 
 router = APIRouter(tags=["collaboration"])
 
-# ── In-memory studio intelligence state for AI invoices, referrals, and QR camera traps ──
 _AI_GENERATED_INVOICES: list[AiGeneratedInvoiceDto] = []
-_CREATOR_REFERRALS: list[CreatorReferralEntryDto] = [
-    CreatorReferralEntryDto(
-        id="ref-1",
-        referred_name="Marcus Vance Studio",
-        referred_email="marcus@vancestudios.co.uk",
-        role="creator",
-        status="Reward Paid",
-        date="Oct 04, 2025",
-        reward_amount=350,
-        bonus_storage_gb=250,
-    ),
-    CreatorReferralEntryDto(
-        id="ref-2",
-        referred_name="Sienna & Lucas Sterling",
-        referred_email="sienna.sterling@luxuryevents.it",
-        role="client",
-        status="First Project Booked",
-        date="Oct 11, 2025",
-        reward_amount=850,
-        bonus_storage_gb=250,
-    ),
-    CreatorReferralEntryDto(
-        id="ref-3",
-        referred_name="Aurelia Editorial Paris",
-        referred_email="contact@aureliaparis.fr",
-        role="creator",
-        status="Joined Studio",
-        date="Oct 19, 2025",
-        reward_amount=350,
-        bonus_storage_gb=250,
-    ),
-    CreatorReferralEntryDto(
-        id="ref-4",
-        referred_name="Julian & Clara Mercer",
-        referred_email="clara.mercer@ateliermercer.com",
-        role="client",
-        status="First Project Booked",
-        date="Oct 24, 2025",
-        reward_amount=1300,
-        bonus_storage_gb=750,
-    ),
-]
 _SECURITY_SESSIONS: dict[str, ScreenSecurityStatusResponse] = {}
 
 
-def _default_new_clients() -> list[NewClientNotificationDto]:
-    return [
-        NewClientNotificationDto(
-            id="nc-1",
-            client_name="Clara & Julian Mercer",
-            client_email="clara.mercer@ateliermercer.com",
-            avatar="https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&h=150&fit=crop",
-            project_title="Lake Como Destination Wedding",
-            project_type="Wedding",
-            location="Villa Balbianello, Lake Como, Italy",
-            shoot_date="Oct 28, 2025",
-            package_amount=12500,
-            status="New Booking",
-            received_at="18 mins ago",
-            notes="Full-day Hybrid Photo + 4K Cinema Reel, aerial drone coverage & rehearsal dinner.",
-        ),
-        NewClientNotificationDto(
-            id="nc-2",
-            client_name="Maison Lumière Paris",
-            client_email="production@maisonlumiere.fr",
-            avatar="https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&h=150&fit=crop",
-            project_title="SS26 Haute Couture Lookbook",
-            project_type="Editorial",
-            location="Place Vendôme, Paris, France",
-            shoot_date="Nov 12, 2025",
-            package_amount=6800,
-            status="Contract Signed",
-            received_at="2 hours ago",
-            notes="40 retouched editorial plates + 16:9 & 9:16 social campaign motion cuts.",
-        ),
-        NewClientNotificationDto(
-            id="nc-3",
-            client_name="Vanguard Ventures",
-            client_email="events@vanguardvc.io",
-            avatar="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&h=150&fit=crop",
-            project_title="Vanguard Global Founders Summit",
-            project_type="Corporate",
-            location="Shoreditch House, London, UK",
-            shoot_date="Dec 03, 2025",
-            package_amount=5400,
-            status="New Enquiry",
-            received_at="5 hours ago",
-            notes="Multi-cam 4K keynote capture, executive portraits & same-day press highlights.",
-        ),
-    ]
-
-
-def _default_weather() -> NextProjectWeatherDto:
-    return NextProjectWeatherDto(
-        project_id="1",
-        project_title="Smith & Wesson Wedding",
-        client_name="Jane Smith",
-        location="Val d’Orcia, Tuscany, Italy",
-        shoot_date="Oct 12, 2025",
-        days_until_shoot=3,
-        temp_c=24,
-        temp_f=75,
-        condition="Golden Clear Sky",
-        humidity=48,
-        wind_kmh=8,
-        wind_direction="NW",
-        drone_status="Optimal for 4K Aerials",
-        uv_index="5 (Moderate)",
-        golden_hour="17:42 – 18:35",
-        blue_hour="18:35 – 19:05",
-        ai_lighting_note="Warm 3500K golden hour light across the cypress ridge at 17:45. Low 8 km/h breeze is cleared for 4K ProRes drone flight.",
-        location_image="https://images.unsplash.com/photo-1519741497674-611481863552?w=800&h=500&fit=crop",
-        hourly_slots=[
-            WeatherDaySlotDto(label="14:00 Prep", temp_c=25, condition="Sunny", wind_kmh=9, precip_chance=5),
-            WeatherDaySlotDto(label="16:00 Ceremony", temp_c=24, condition="Golden Clear", wind_kmh=8, precip_chance=5),
-            WeatherDaySlotDto(label="17:45 Golden Hr", temp_c=22, condition="Golden Clear", wind_kmh=6, precip_chance=0),
-            WeatherDaySlotDto(label="19:00 Reception", temp_c=19, condition="Golden Clear", wind_kmh=5, precip_chance=0),
-        ],
+async def _load_live_new_clients(session: AsyncSession) -> list[NewClientNotificationDto]:
+    rows = list(
+        await session.scalars(
+            select(EnquiryModel).order_by(desc(EnquiryModel.created_at)).limit(5)
+        )
     )
+    items: list[NewClientNotificationDto] = []
+    for row in rows:
+        full_name = f"{row.first_name} {row.last_name}".strip() or row.email
+        items.append(
+            NewClientNotificationDto(
+                id=row.id,
+                client_name=full_name,
+                client_email=row.email,
+                avatar="",
+                project_title=f"{full_name} — {row.event_type}",
+                project_type=row.event_type or "Enquiry",
+                location="",
+                shoot_date=row.event_date.strftime("%b %d, %Y") if row.event_date else "TBD",
+                package_amount=int((row.budget_min_minor or 0) // 100),
+                status=row.status.replace("_", " ").title(),
+                received_at=row.created_at.strftime("%b %d, %H:%M"),
+                notes=row.message[:240],
+            )
+        )
+    return items
 
 
-def _default_pending_messages() -> list[PendingClientMessageDto]:
+async def _load_live_pending_messages(session: AsyncSession) -> list[PendingClientMessageDto]:
+    rows = list(
+        await session.scalars(
+            select(DirectMessageModel)
+            .where(DirectMessageModel.sender_role == "customer")
+            .order_by(desc(DirectMessageModel.created_at))
+            .limit(10)
+        )
+    )
     return [
         PendingClientMessageDto(
-            id="msg-1",
-            client_name="Jane Smith",
-            client_email="jane.smith@example.com",
-            client_avatar="https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&h=150&fit=crop",
-            project_id="1",
-            project_title="Smith & Wesson Wedding",
-            preview="Hi! Can we add 2 hours of rehearsal dinner coverage & drone aerials to our invoice before Friday?",
-            received_at="12m ago",
-            unread=True,
-            category="Invoice Request",
-            suggested_invoice_amount=4850,
-        ),
-        PendingClientMessageDto(
-            id="msg-2",
-            client_name="Clara & Julian Mercer",
-            client_email="clara.mercer@ateliermercer.com",
-            client_avatar="https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&h=150&fit=crop",
-            project_id="6",
-            project_title="Lake Como Destination Wedding",
-            preview="We just submitted our new client booking! Could you generate the 50% retainer invoice ($6,250) so we can lock the date?",
-            received_at="28m ago",
-            unread=True,
-            category="New Client",
-            suggested_invoice_amount=6250,
-        ),
-        PendingClientMessageDto(
-            id="msg-3",
-            client_name="Elena Vance",
-            client_email="elena@vancemodels.com",
-            client_avatar="https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&h=150&fit=crop",
-            project_id="2",
-            project_title="Elena's Editorial Shoot",
-            preview="Left 4 pinned notes on the Paris lookbook selects — love the warm kodak grain on shot #14! Can we warm up #18 to match?",
-            received_at="1h ago",
-            unread=True,
-            category="Revision Note",
-        ),
+            id=row.id,
+            client_name=row.sender_name or row.customer_name or "Client",
+            client_email=row.customer_email,
+            client_avatar="",
+            project_id=row.project_id,
+            project_title=row.project_title or "Project Conversation",
+            preview=row.body[:200],
+            received_at=row.created_at.strftime("%b %d, %H:%M"),
+            unread=not row.read_by_creator,
+            category="Client Message",
+        )
+        for row in rows
     ]
 
 
-def _build_referrals_summary(first_name: str | None = None) -> CreatorReferralSummaryDto:
-    prefix = (first_name or "SARAH").upper().replace(" ", "")[:8]
+async def _load_live_referrals(
+    session: AsyncSession, creator_id: str, first_name: str | None = None
+) -> CreatorReferralSummaryDto:
+    rows = list(
+        await session.scalars(
+            select(CreatorReferralModel)
+            .where(CreatorReferralModel.creator_id == creator_id)
+            .order_by(desc(CreatorReferralModel.created_at))
+        )
+    )
+    entries = [
+        CreatorReferralEntryDto(
+            id=r.id,
+            referred_name=r.referred_name,
+            referred_email=r.referred_email,
+            role="client" if r.role == "client" else "creator",
+            status=r.status,
+            date=r.created_at.strftime("%b %d, %Y"),
+            reward_amount=r.reward_amount,
+            bonus_storage_gb=r.bonus_storage_gb,
+        )
+        for r in rows
+    ]
+    prefix = (first_name or "STUDIO").upper().replace(" ", "")[:8]
     code = f"{prefix}-CABMORA-VIP"
-    total_earnings = sum(r.reward_amount for r in _CREATOR_REFERRALS)
-    pending_payouts = sum(
-        r.reward_amount for r in _CREATOR_REFERRALS if r.status != "Reward Paid"
-    )
-    bonus_storage = sum(r.bonus_storage_gb for r in _CREATOR_REFERRALS)
+    total_earnings = sum(r.reward_amount for r in entries)
+    pending_payouts = sum(r.reward_amount for r in entries if r.status != "Reward Paid")
+    bonus_storage = sum(r.bonus_storage_gb for r in entries)
     return CreatorReferralSummaryDto(
         referral_code=code,
         referral_link=f"https://cabmora.com/flow/apply?ref={code}",
-        tier="Gold Studio Ambassador",
+        tier="Gold Studio Ambassador" if len(entries) >= 3 else "Studio Ambassador",
         next_tier="Platinum Partner (0% Platform Fee)",
-        tier_progress_percent=76,
+        tier_progress_percent=min(100, len(entries) * 20),
         total_earnings=total_earnings,
         pending_payouts=pending_payouts,
         bonus_storage_gb=bonus_storage,
-        conversion_rate=68,
-        referrals=_CREATOR_REFERRALS,
+        conversion_rate=100 if entries else 0,
+        referrals=entries,
     )
 
 
@@ -491,12 +412,12 @@ async def respond_to_project_call(
 async def get_my_briefing(
     actor: CurrentActiveUserDep,
     use_case: Annotated[GetCreatorBriefing, Depends(get_creator_briefing)],
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CreatorBriefingResponse:
     b = await use_case.execute(actor)
-    new_clients = _default_new_clients()
-    weather = _default_weather()
-    pending_messages = _default_pending_messages()
-    referrals = _build_referrals_summary(actor.first_name)
+    new_clients = await _load_live_new_clients(session)
+    pending_messages = await _load_live_pending_messages(session)
+    referrals = await _load_live_referrals(session, str(actor.id), actor.first_name)
 
     action_items = [
         BriefingActionItemResponse(
@@ -511,62 +432,22 @@ async def get_my_briefing(
         for i in b.action_items
     ]
 
-    if not action_items:
-        action_items = [
-            BriefingActionItemResponse(
-                kind="call",
-                title="Pending Video Call: Final Sunset Timeline & Drone Shot List",
-                subtitle="Jane Smith requested a 30-min call today • Tuscany shoot in 3 days",
-                project_id="1",
-                project_title="Smith & Wesson Wedding",
-                url="/projects/1",
-                priority="urgent",
-            ),
-            BriefingActionItemResponse(
-                kind="comment",
-                title="Unread Client Message: Add Rehearsal Dinner & Retainer Invoice",
-                subtitle="Jane Smith & Clara Mercer sent invoice & coverage requests",
-                project_id="1",
-                project_title="Smith & Wesson Wedding",
-                url="/messages",
-                priority="urgent",
-            ),
-            BriefingActionItemResponse(
-                kind="revision",
-                title="4 Pinned Color-Grade Notes on Paris Lookbook Selects",
-                subtitle="Elena Vance requested warmer Kodak film grain on hero plate #18",
-                project_id="2",
-                project_title="Elena's Editorial Shoot",
-                url="/projects/2",
-                priority="high",
-            ),
-            BriefingActionItemResponse(
-                kind="deadline",
-                title="Export High-Res Proof Gallery & 4K Highlight Film",
-                subtitle="Tuscany weather forecast: 24°C Golden Clear Sky (Optimal for Drone)",
-                project_id="1",
-                project_title="Smith & Wesson Wedding",
-                url="/projects/1",
-                priority="high",
-            ),
-        ]
-
+    unread_msgs = len([m for m in pending_messages if m.unread])
     return CreatorBriefingResponse(
         headline=b.headline,
         summary_text=(
-            f"{len(new_clients)} new client notifications, {max(2, b.pending_calls_count)} pending call requests, "
-            f"{len([m for m in pending_messages if m.unread])} unread client messages, and a {weather.temp_c}°C "
-            f"{weather.condition} forecast for your next shoot in {weather.location}."
+            f"{b.projects_in_progress} active project(s), {len(new_clients)} enquiry lead(s), "
+            f"{b.pending_calls_count} pending call request(s), and {unread_msgs} unread client message(s)."
         ),
-        projects_in_progress=max(6, b.projects_in_progress),
-        pending_tasks_count=max(5, b.pending_tasks_count),
-        revision_requests_count=max(2, b.revision_requests_count),
-        unread_comments_count=max(4, b.unread_comments_count),
-        upcoming_deadlines_count=max(3, b.upcoming_deadlines_count),
-        pending_calls_count=max(2, b.pending_calls_count),
+        projects_in_progress=b.projects_in_progress,
+        pending_tasks_count=b.pending_tasks_count,
+        revision_requests_count=b.revision_requests_count,
+        unread_comments_count=b.unread_comments_count,
+        upcoming_deadlines_count=b.upcoming_deadlines_count,
+        pending_calls_count=b.pending_calls_count,
         action_items=action_items,
         new_clients=new_clients,
-        next_project_weather=weather,
+        next_project_weather=None,
         pending_messages=pending_messages,
         referrals_summary=referrals,
     )
@@ -577,45 +458,19 @@ async def chat_my_briefing(
     body: BriefingChatRequest,
     actor: CurrentActiveUserDep,
     use_case: Annotated[GetCreatorBriefing, Depends(get_creator_briefing)],
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> BriefingChatResponse:
     b = await use_case.execute(actor)
     q = body.message.strip().lower()
-
-    sample_images = [
-        AiVisualAttachmentDto(
-            url="https://images.unsplash.com/photo-1519741497674-611481863552?w=900&h=600&fit=crop",
-            caption="Tuscany Golden Hour Ridge — 3500K Warm Film LUT Reference",
-            tag="Golden Hour Reference",
-        ),
-        AiVisualAttachmentDto(
-            url="https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?w=900&h=600&fit=crop",
-            caption="Paris Editorial Softbox Lighting & Kodak Portra 400 Grain",
-            tag="Editorial Moodboard",
-        ),
-    ]
-
-    if body.images and "invoice" not in q:
-        return BriefingChatResponse(
-            reply=f"I analyzed your {len(body.images)} attached reference image(s). Exposure dynamic range looks balanced at +0.3 EV with warm 3600K highlights. Here are matching visual reference plates and the weather forecast for your next shoot:",
-            images=sample_images,
-            weather_forecast=_default_weather(),
-        )
+    clients = await _load_live_new_clients(session)
+    pending = await _load_live_pending_messages(session)
 
     if any(k in q for k in ("invoice", "bill", "retainer", "quote")):
-        client_name = "Jane Smith"
-        client_email = "jane.smith@example.com"
-        project_title = "Smith & Wesson Wedding"
-        amount = 4850
-        if "clara" in q or "mercer" in q or "como" in q:
-            client_name = "Clara & Julian Mercer"
-            client_email = "clara.mercer@ateliermercer.com"
-            project_title = "Lake Como Destination Wedding"
-            amount = 6250
-        elif "elena" in q or "paris" in q:
-            client_name = "Elena Vance"
-            client_email = "elena@vancemodels.com"
-            project_title = "Elena's Editorial Shoot"
-            amount = 4200
+        lead = clients[0] if clients else None
+        client_name = lead.client_name if lead else "Studio Client"
+        client_email = lead.client_email if lead else actor.email
+        project_title = lead.project_title if lead else "Studio Production"
+        amount = lead.package_amount if (lead and lead.package_amount > 0) else 2500
         m = re.search(r"\$?(\d{3,6})", body.message)
         if m:
             amount = int(m.group(1))
@@ -625,47 +480,43 @@ async def chat_my_briefing(
                 client_email=client_email,
                 project_title=project_title,
                 amount=amount,
-                include_drone=True,
-                include_rehearsal="jane" in q,
+                include_drone="drone" in q,
+                include_rehearsal="rehearsal" in q,
             )
         )
         return BriefingChatResponse(
-            reply=f"I generated creator invoice {inv.id} for {inv.client} ({inv.project}) totaling ${inv.amount:,}. It has been saved to your studio billing ledger.",
+            reply=f"I generated creator invoice {inv.id} for {inv.client} ({inv.project}) totaling ${inv.amount:,}.",
             generated_invoice=inv,
         )
 
-    if any(k in q for k in ("weather", "forecast", "tuscany", "drone", "next project")):
-        wf = _default_weather()
+    if any(k in q for k in ("new client", "booking", "onboard", "enquir")):
         return BriefingChatResponse(
-            reply=f"Live forecast for {wf.project_title} in {wf.location} ({wf.shoot_date}): {wf.temp_c}°C / {wf.temp_f}°F {wf.condition}. Wind is {wf.wind_kmh} km/h {wf.wind_direction} ({wf.drone_status}).",
-            weather_forecast=wf,
-            images=sample_images[:1],
-        )
-
-    if any(k in q for k in ("new client", "booking", "onboard")):
-        clients = _default_new_clients()
-        return BriefingChatResponse(
-            reply=f"You have {len(clients)} new client notifications totaling ${sum(c.package_amount for c in clients):,}.",
+            reply=(
+                f"You currently have {len(clients)} live client enquiry lead(s) in your pipeline."
+                if clients
+                else "You have no client enquiries yet. New enquiries submitted on your landing page will appear here immediately."
+            ),
             new_clients=clients,
-        )
-
-    if any(k in q for k in ("image", "photo", "moodboard", "visual", "lighting")):
-        return BriefingChatResponse(
-            reply="Here are AI-curated visual moodboard references, golden hour lighting setups, and color-grading plates for your upcoming shoots:",
-            images=sample_images,
         )
 
     if any(k in q for k in ("call", "meeting", "video", "schedule", "message", "unread")):
         return BriefingChatResponse(
-            reply="Here are your pending video call requests and unread client messages awaiting your response:",
-            pending_messages=_default_pending_messages(),
+            reply=(
+                f"You have {len(pending)} recent client message(s) and {b.pending_calls_count} pending call request(s)."
+                if pending or b.pending_calls_count
+                else "You are all caught up — no unread messages or pending call requests."
+            ),
+            pending_messages=pending,
         )
 
     return BriefingChatResponse(
-        reply="Here is your complete studio intelligence pulse: 3 new client bookings, 24°C Golden Clear weather forecast for Tuscany, pending calls & messages, and AI invoicing ready.",
-        weather_forecast=_default_weather(),
-        new_clients=_default_new_clients()[:2],
-        images=sample_images,
+        reply=(
+            f"Live studio summary: {b.projects_in_progress} active project(s), "
+            f"{len(clients)} enquiry lead(s), {len(pending)} client message(s), and "
+            f"{b.pending_tasks_count} open task(s)."
+        ),
+        new_clients=clients[:2],
+        pending_messages=pending[:3],
         suggested_links=[
             BriefingActionItemResponse(
                 kind=i.kind,
@@ -703,8 +554,9 @@ async def create_ai_generated_invoice(
 @router.get("/creators/me/referrals", response_model=CreatorReferralSummaryDto)
 async def get_my_referrals(
     actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CreatorReferralSummaryDto:
-    return _build_referrals_summary(actor.first_name)
+    return await _load_live_referrals(session, str(actor.id), actor.first_name)
 
 
 @router.post(
@@ -715,19 +567,22 @@ async def get_my_referrals(
 async def invite_referral(
     body: CreatorReferralInviteRequest,
     actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CreatorReferralSummaryDto:
-    new_entry = CreatorReferralEntryDto(
-        id=f"ref-{len(_CREATOR_REFERRALS) + 1}",
-        referred_name=body.name,
-        referred_email=body.email,
+    row = CreatorReferralModel(
+        id=f"ref-{uuid4().hex[:10]}",
+        creator_id=str(actor.id),
+        referred_name=body.name.strip(),
+        referred_email=body.email.strip(),
         role=body.role,
         status="Invited",
-        date=datetime.now(timezone.utc).strftime("%b %d, %Y"),
         reward_amount=350 if body.role == "creator" else 250,
         bonus_storage_gb=250,
+        created_at=datetime.now(timezone.utc),
     )
-    _CREATOR_REFERRALS.insert(0, new_entry)
-    return _build_referrals_summary(actor.first_name)
+    session.add(row)
+    await session.commit()
+    return await _load_live_referrals(session, str(actor.id), actor.first_name)
 
 
 @router.post(
@@ -814,51 +669,58 @@ async def reset_optical_qr_camera_trap(
 @router.get("/clients/me/briefing", response_model=ClientBriefingResponse)
 async def get_my_client_briefing(
     actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ClientBriefingResponse:
     first = actor.first_name or "Valued Client"
-    deadline = (datetime.now(timezone.utc) + timedelta(days=2, hours=14)).isoformat()
+    my_projects = list(
+        await session.scalars(
+            select(ProjectModel)
+            .where(ProjectModel.customer_id == str(actor.id))
+            .order_by(desc(ProjectModel.created_at))
+        )
+    )
+    next_proj = my_projects[0] if my_projects else None
+    deadline_iso = (
+        datetime.combine(next_proj.deadline, datetime.min.time(), tzinfo=timezone.utc).isoformat()
+        if next_proj and next_proj.deadline
+        else datetime.now(timezone.utc).isoformat()
+    )
+    pending_approvals = sum(1 for p in my_projects if p.stage == "in_review")
+    action_items = [
+        BriefingActionItemResponse(
+            kind="revision" if p.stage == "in_review" else "task",
+            title=p.title,
+            subtitle=f"Stage: {p.stage.replace('_', ' ').title()}" + (f" • {p.location}" if p.location else ""),
+            project_id=p.id,
+            project_title=p.title,
+            url=f"/client/projects/{p.id}",
+            priority="high" if p.stage == "in_review" else "normal",
+        )
+        for p in my_projects[:4]
+    ]
     return ClientBriefingResponse(
-        headline=f"Welcome back, {first}! Your studio deliverables & shoot countdown are live.",
-        summary_text="45 retouched photographs and 1 4K highlight reel are ready for your review. Your next venue shoot is 18.4 km away with a 48-hour proofing deadline warning.",
-        active_projects_count=2,
-        photos_ready_count=45,
-        pending_approvals_count=1,
-        upcoming_calls_count=1,
-        next_project_title="Smith & Wesson Wedding",
-        next_project_venue="Val d’Orcia Villa, Tuscany, Italy",
-        venue_distance_km=18.4,
-        venue_travel_time="26 mins drive from Studio Base",
-        deadline_iso=deadline,
-        deadline_warning="URGENT DEADLINE WARNING: Final album selection & color-grade sign-off due in 2 days (14h remaining).",
-        action_items=[
-            BriefingActionItemResponse(
-                kind="revision",
-                title="Review 45 Released Proof Photographs & Approve Album Selects",
-                subtitle="Smith & Wesson Wedding • Deadline in 2 days • 18.4 km to venue",
-                project_id="1",
-                project_title="Smith & Wesson Wedding",
-                url="/client/projects",
-                priority="urgent",
-            ),
-            BriefingActionItemResponse(
-                kind="call",
-                title="Upcoming Video Sync with Lead Photographer Sarah Cabmora",
-                subtitle="Final Sunset Timeline & Shot List Walkthrough • Today at 16:30",
-                project_id="1",
-                project_title="Smith & Wesson Wedding",
-                url="/client/messages",
-                priority="high",
-            ),
-            BriefingActionItemResponse(
-                kind="task",
-                title="Outstanding Milestone Invoice INV-2025-042 ($4,250)",
-                subtitle="Due in 48 hours to unlock uncompressed 4K master downloads",
-                project_id="1",
-                project_title="Smith & Wesson Wedding",
-                url="/client/billing",
-                priority="high",
-            ),
-        ],
+        headline=f"Welcome back, {first}.",
+        summary_text=(
+            f"You have {len(my_projects)} active project(s)"
+            + (f" and {pending_approvals} waiting for your review." if pending_approvals else ".")
+            if my_projects
+            else "No active projects yet. Send an inquiry to book your next session."
+        ),
+        active_projects_count=len(my_projects),
+        photos_ready_count=0,
+        pending_approvals_count=pending_approvals,
+        upcoming_calls_count=0,
+        next_project_title=next_proj.title if next_proj else "No active project",
+        next_project_venue=next_proj.location if (next_proj and next_proj.location) else "TBD",
+        venue_distance_km=0.0,
+        venue_travel_time="",
+        deadline_iso=deadline_iso,
+        deadline_warning=(
+            f"Next deadline: {next_proj.deadline.strftime('%b %d, %Y')}"
+            if next_proj and next_proj.deadline
+            else ""
+        ),
+        action_items=action_items,
     )
 
 
@@ -866,42 +728,237 @@ async def get_my_client_briefing(
 async def chat_my_client_briefing(
     body: BriefingChatRequest,
     actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> BriefingChatResponse:
-    q = body.message.strip().lower()
-    sample_images = [
-        AiVisualAttachmentDto(
-            url="https://images.unsplash.com/photo-1519741497674-611481863552?w=900&h=600&fit=crop",
-            caption="Released Proof #14 — Golden Hour Ridge (Watermarked Client Preview)",
-            tag="Ready for Review",
-        ),
-        AiVisualAttachmentDto(
-            url="https://images.unsplash.com/photo-1511285560929-80b456fea0bc?w=900&h=600&fit=crop",
-            caption="Released Proof #22 — Editorial Portrait Plate",
-            tag="Approved Select",
-        ),
-    ]
-    if any(k in q for k in ("distance", "venue", "countdown", "deadline", "when")):
-        return BriefingChatResponse(
-            reply="Your next project venue (Val d’Orcia Villa, Tuscany) is 18.4 km away (approx. 26 mins travel). Warning: Your final proofing selection deadline is in 2 days and 14 hours!",
-            weather_forecast=_default_weather(),
-            images=sample_images[:1],
+    my_projects = list(
+        await session.scalars(
+            select(ProjectModel)
+            .where(ProjectModel.customer_id == str(actor.id))
+            .order_by(desc(ProjectModel.created_at))
         )
-    if any(k in q for k in ("photo", "gallery", "image", "proof", "deliver")):
-        return BriefingChatResponse(
-            reply="You have 45 released photographs ready for your proofing review. Here are two highlighted selects from your gallery:",
-            images=sample_images,
-        )
-    return BriefingChatResponse(
-        reply="Hello! I am your Personal Client AI Concierge. I can show your released gallery previews, live shoot countdown & venue distance (18.4 km), deadline warnings, or connect you on a live call with your creator.",
-        weather_forecast=_default_weather(),
-        images=sample_images,
     )
+    if not my_projects:
+        return BriefingChatResponse(
+            reply="You do not have any active projects yet. Submit an inquiry on our booking page and your project will appear here as soon as it is confirmed."
+        )
+    titles = ", ".join(p.title for p in my_projects[:3])
+    return BriefingChatResponse(
+        reply=f"You currently have {len(my_projects)} project(s): {titles}. Open any project in your portal to review galleries, leave notes, or message your studio directly."
+    )
+
+
+# ── Real-Time Direct Messaging Endpoints (Persisted in Postgres) ────────────
+
+
+@router.get("/messages/threads", response_model=list[DirectMessageThreadDto])
+async def list_message_threads(
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[DirectMessageThreadDto]:
+    is_customer = actor.role is UserRole.CUSTOMER
+    if is_customer:
+        projects = list(
+            await session.scalars(
+                select(ProjectModel)
+                .where(ProjectModel.customer_id == str(actor.id))
+                .order_by(desc(ProjectModel.created_at))
+            )
+        )
+    else:
+        projects = list(
+            await session.scalars(
+                select(ProjectModel).order_by(desc(ProjectModel.created_at)).limit(100)
+            )
+        )
+
+    project_ids = [p.id for p in projects]
+    customer_ids = {p.customer_id for p in projects if p.customer_id}
+    users_by_id: dict[str, UserModel] = {}
+    if customer_ids:
+        user_rows = list(
+            await session.scalars(select(UserModel).where(UserModel.id.in_(customer_ids)))
+        )
+        users_by_id = {u.id: u for u in user_rows}
+
+    if is_customer:
+        msg_stmt = select(DirectMessageModel).where(
+            or_(
+                DirectMessageModel.customer_id == str(actor.id),
+                DirectMessageModel.project_id.in_(project_ids) if project_ids else False,
+            )
+        )
+    else:
+        msg_stmt = select(DirectMessageModel)
+    msg_rows = list(await session.scalars(msg_stmt.order_by(DirectMessageModel.created_at.asc())))
+
+    msgs_by_project: dict[str, list[DirectMessageModel]] = {}
+    for m in msg_rows:
+        msgs_by_project.setdefault(m.project_id, []).append(m)
+
+    threads: list[DirectMessageThreadDto] = []
+    seen_project_ids: set[str] = set()
+
+    for p in projects:
+        seen_project_ids.add(p.id)
+        cust = users_by_id.get(p.customer_id) if p.customer_id else None
+        p_msgs = msgs_by_project.get(p.id, [])
+        unread = sum(
+            1
+            for m in p_msgs
+            if (not m.read_by_customer if is_customer else not m.read_by_creator)
+        )
+        last = p_msgs[-1] if p_msgs else None
+        threads.append(
+            DirectMessageThreadDto(
+                project_id=p.id,
+                project_title=p.title,
+                client_id=p.customer_id,
+                client_name=f"{cust.first_name} {cust.last_name}".strip() if cust else "Unassigned Client",
+                client_email=cust.email if cust else "",
+                stage=p.stage,
+                unread_count=unread,
+                last_message_preview=last.body if last else "Start a conversation about this project.",
+                last_message_at=last.created_at.isoformat() if last else p.created_at.isoformat(),
+                messages=[
+                    DirectMessageItemDto(
+                        id=m.id,
+                        project_id=m.project_id,
+                        sender_id=m.sender_id,
+                        sender_role=m.sender_role if m.sender_role in ("customer", "creator", "admin") else "customer",
+                        sender_name=m.sender_name,
+                        body=m.body,
+                        attachment_url=m.attachment_url,
+                        created_at=m.created_at.isoformat(),
+                    )
+                    for m in p_msgs
+                ],
+            )
+        )
+
+    # Include any message threads not linked to a listed project (e.g., general studio chats)
+    for pid, p_msgs in msgs_by_project.items():
+        if pid in seen_project_ids or not p_msgs:
+            continue
+        first_m = p_msgs[0]
+        last = p_msgs[-1]
+        unread = sum(
+            1
+            for m in p_msgs
+            if (not m.read_by_customer if is_customer else not m.read_by_creator)
+        )
+        threads.append(
+            DirectMessageThreadDto(
+                project_id=pid,
+                project_title=first_m.project_title or "Direct Conversation",
+                client_id=first_m.customer_id,
+                client_name=first_m.customer_name or "Client",
+                client_email=first_m.customer_email,
+                stage="booked",
+                unread_count=unread,
+                last_message_preview=last.body,
+                last_message_at=last.created_at.isoformat(),
+                messages=[
+                    DirectMessageItemDto(
+                        id=m.id,
+                        project_id=m.project_id,
+                        sender_id=m.sender_id,
+                        sender_role=m.sender_role if m.sender_role in ("customer", "creator", "admin") else "customer",
+                        sender_name=m.sender_name,
+                        body=m.body,
+                        attachment_url=m.attachment_url,
+                        created_at=m.created_at.isoformat(),
+                    )
+                    for m in p_msgs
+                ],
+            )
+        )
+
+    threads.sort(key=lambda t: t.last_message_at or "", reverse=True)
+    return threads
+
+
+@router.post(
+    "/messages/threads/{project_id}",
+    response_model=DirectMessageItemDto,
+    status_code=status.HTTP_201_CREATED,
+)
+async def send_direct_message(
+    project_id: str,
+    body: DirectMessageSendRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> DirectMessageItemDto:
+    proj = await session.get(ProjectModel, project_id)
+    if actor.role is UserRole.CUSTOMER and proj is not None and proj.customer_id != str(actor.id):
+        raise HTTPException(status_code=403, detail="You do not have access to this conversation.")
+
+    customer_id: str | None = proj.customer_id if proj else (str(actor.id) if actor.role is UserRole.CUSTOMER else None)
+    customer_name = ""
+    customer_email = ""
+    if customer_id:
+        cust = await session.get(UserModel, customer_id)
+        if cust:
+            customer_name = f"{cust.first_name} {cust.last_name}".strip()
+            customer_email = cust.email
+
+    now = datetime.now(timezone.utc)
+    sender_role = actor.role.value if actor.role.value in ("customer", "creator", "admin") else "creator"
+    msg = DirectMessageModel(
+        id=f"dm-{uuid4().hex[:12]}",
+        project_id=project_id,
+        project_title=proj.title if proj else "Studio Conversation",
+        customer_id=customer_id,
+        customer_name=customer_name or actor.full_name,
+        customer_email=customer_email or actor.email,
+        sender_id=str(actor.id),
+        sender_role=sender_role,
+        sender_name=actor.full_name or actor.email,
+        body=body.body.strip(),
+        attachment_url=body.attachment_url,
+        read_by_creator=sender_role != "customer",
+        read_by_customer=sender_role == "customer",
+        created_at=now,
+    )
+    session.add(msg)
+    await session.commit()
+    return DirectMessageItemDto(
+        id=msg.id,
+        project_id=msg.project_id,
+        sender_id=msg.sender_id,
+        sender_role=sender_role,  # type: ignore[arg-type]
+        sender_name=msg.sender_name,
+        body=msg.body,
+        attachment_url=msg.attachment_url,
+        created_at=msg.created_at.isoformat(),
+    )
+
+
+@router.post("/messages/threads/{project_id}/read", status_code=status.HTTP_204_NO_CONTENT)
+async def mark_thread_read(
+    project_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    rows = list(
+        await session.scalars(
+            select(DirectMessageModel).where(DirectMessageModel.project_id == project_id)
+        )
+    )
+    is_customer = actor.role is UserRole.CUSTOMER
+    for m in rows:
+        if is_customer:
+            m.read_by_customer = True
+        else:
+            m.read_by_creator = True
+    await session.commit()
 
 
 # ── Community Endpoints (Persisted in Postgres) ─────────────────────────────
 
 
 async def _ensure_community_seeded(session: AsyncSession) -> None:
+    # No mock auto-seeding: community feed shows only real posts persisted in Postgres.
+    return
     existing_post = await session.scalar(select(CommunityPostModel.id).limit(1))
     if existing_post is not None:
         return
@@ -1489,6 +1546,8 @@ async def respond_community_collaboration(
 
 
 async def _ensure_team_seeded(session: AsyncSession) -> None:
+    # No mock auto-seeding: studio team shows only real team members persisted in Postgres.
+    return
     existing = await session.scalar(select(StudioTeamMemberModel.id).limit(1))
     if existing is not None:
         return
@@ -1688,7 +1747,7 @@ async def get_project_settings(
     if row is None:
         return ProjectSettingsDto(
             project_id=project_id,
-            assigned_team_member_ids=["tm-1", "tm-4"],
+            assigned_team_member_ids=[],
         )
     return _project_settings_to_dto(row)
 
