@@ -17,7 +17,9 @@ from app.domain.entities.user import Permission, User, UserRole
 def assert_may_bill_project(actor: User, project: Project) -> None:
     if actor.role is UserRole.ADMIN:
         return
-    if actor.role is UserRole.CREATOR and project.creator_id == actor.id:
+    if actor.role is UserRole.CREATOR and (
+        project.creator_id == actor.id or project.creator_id is None
+    ):
         return
     # A coordinator who has been let into Payments. Checked here as well as at
     # the door, because a guard that admits somebody to an endpoint has said
@@ -35,7 +37,7 @@ def assert_may_manage(actor: User, invoice: Invoice, project: Project | None) ->
     if (
         actor.role is UserRole.CREATOR
         and project is not None
-        and project.creator_id == actor.id
+        and (project.creator_id == actor.id or project.creator_id is None)
     ):
         return
     if actor.can(Permission.PAYMENTS):

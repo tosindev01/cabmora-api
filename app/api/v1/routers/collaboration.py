@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     CurrentActiveUserDep,
+    OptionalStorageDep,
     get_create_project_task,
     get_creator_briefing,
     get_delete_project_task,
@@ -20,6 +21,7 @@ from app.api.deps import (
     get_respond_to_project_call,
     get_update_project_task,
 )
+from app.domain.services.media_storage import MediaStorage
 from app.core.config import get_settings
 from app.domain.entities.user import UserRole
 from app.infrastructure.database import get_session
@@ -1383,6 +1385,15 @@ async def get_community_followers(
     )
 
 
+async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) -> str:
+    if not avatar_key or storage is None:
+        return ""
+    try:
+        return await storage.presign_download(key=avatar_key, expires_in=900)
+    except Exception:
+        return ""
+
+
 @router.post(
     "/community/posts/share-completed-job",
     response_model=CommunityFeedResponse,
@@ -1392,10 +1403,12 @@ async def share_completed_job_to_community(
     body: CommunityShareCompletedJobRequest,
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
     await _ensure_community_seeded(session)
-    creator_name = actor.full_name or "Sarah Cabmora"
-    handle = f"@{(actor.first_name or 'sarah').lower()}cabmora_studio"
+    creator_name = actor.full_name or actor.email
+    handle = f"@{(actor.first_name or 'creator').lower()}"
+    avatar_url = await _resolve_avatar(actor.avatar_key, storage)
     new_post = CommunityPostModel(
         id=f"post-{uuid4().hex[:10]}",
         project_id=body.project_id,
@@ -1403,24 +1416,18 @@ async def share_completed_job_to_community(
         project_type=body.project_type,
         client_name=body.client_name,
         location=body.location,
-        venue_distance_km=14.2,
+        venue_distance_km=0.0,
         completed_date="Completed & Delivered • Just now",
         deliverables_summary=body.deliverables_summary,
         creator_id=str(actor.id),
         creator_name=creator_name,
         creator_handle=handle,
-        creator_specialization="Partner Photographer & Videographer",
-        creator_avatar=actor.avatar_url
-        or "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&h=150&fit=crop",
+        creator_specialization="Cabmora Creator",
+        creator_avatar=avatar_url,
         caption=body.caption,
-        media_urls_json=json.dumps(
-            body.media_urls
-            or [
-                "https://images.unsplash.com/photo-1519741497674-611481863552?w=900&h=600&fit=crop"
-            ]
-        ),
-        likes_count=1,
-        liked_by_me=True,
+        media_urls_json=json.dumps(body.media_urls or []),
+        likes_count=0,
+        liked_by_me=False,
         created_at_label="Just now",
         created_at=datetime.now(timezone.utc),
     )
@@ -1471,18 +1478,19 @@ async def comment_on_community_post(
     body: CommunityCommentRequest,
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
     await _ensure_community_seeded(session)
     post = await session.get(CommunityPostModel, post_id)
     if post is not None:
+        avatar_url = await _resolve_avatar(actor.avatar_key, storage)
         session.add(
             CommunityCommentModel(
                 id=f"cm-{uuid4().hex[:10]}",
                 post_id=post_id,
-                author_name=actor.full_name or "Studio Member",
+                author_name=actor.full_name or actor.email,
                 author_role=body.author_role,
-                author_avatar=actor.avatar_url
-                or "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&h=150&fit=crop",
+                author_avatar=avatar_url,
                 text=body.text,
                 created_at_label="Just now",
                 created_at=datetime.now(timezone.utc),
@@ -1497,17 +1505,18 @@ async def request_community_collaboration(
     body: CommunityCollaborationCreateRequest,
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
 ) -> CommunityFeedResponse:
     await _ensure_community_seeded(session)
+    avatar_url = await _resolve_avatar(actor.avatar_key, storage)
     session.add(
         CommunityCollaborationModel(
             id=f"col-{uuid4().hex[:10]}",
             post_id=body.post_id,
             project_title=body.project_title,
-            requester_name=actor.full_name or "Sarah Cabmora",
+            requester_name=actor.full_name or actor.email,
             requester_role=body.requester_role,
-            requester_avatar=actor.avatar_url
-            or "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&h=150&fit=crop",
+            requester_avatar=avatar_url,
             target_creator_id=body.target_creator_id,
             target_creator_name=body.target_creator_name,
             proposed_role=body.proposed_role,
