@@ -52,16 +52,50 @@ class SharedPhotographResponse(BaseModel):
     url: str
     #: So the page draws a player for a film and an image for a photograph.
     content_type: str | None = None
+    folder_id: str | None = None
+
+
+class SharedFolderResponse(BaseModel):
+    id: str
+    name: str
+    position: int
+
+
+class SharedCommentResponse(BaseModel):
+    id: str
+    asset_id: str | None = None
+    point_x: float | None = None
+    point_y: float | None = None
+    author_name: str
+    author_role: str | None = None
+    body: str
+    kind: str = "comment"
+    resolved: bool = False
+    created_at: datetime
+
+
+class SharedCommentCreateRequest(BaseModel):
+    author_name: str = Field(default="Client Guest", max_length=120)
+    body: str = Field(..., min_length=1, max_length=2000)
+    asset_id: UUID | None = None
+    point_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    point_y: float | None = Field(default=None, ge=0.0, le=1.0)
+    kind: str = "comment"
 
 
 class SharedGalleryResponse(BaseModel):
-    """What somebody holding a link gets. No ids that lead anywhere, no
-    client details, no stage, no money — a link is to the photographs."""
+    """What somebody holding a link gets."""
 
+    project_id: str = ""
     project_title: str
     event_type: str
     photographs: list[SharedPhotographResponse]
+    folders: list[SharedFolderResponse] = Field(default_factory=list)
     expires_at: datetime
     #: Whether these are the finished files or marked proofs, so the page can
     #: say which rather than leave somebody wondering about the watermark.
     hands_over_originals: bool
+    allow_comments: bool = True
+    allow_downloads: bool = False
+    design: dict = Field(default_factory=dict)
+    comments: list[SharedCommentResponse] = Field(default_factory=list)

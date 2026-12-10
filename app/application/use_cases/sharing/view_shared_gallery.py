@@ -36,10 +36,12 @@ class SharedPhotograph:
     #: does on `_links.Link`: whoever draws this has to know whether to make
     #: an image or a player, and a public share page gets no second chance.
     content_type: str | None = None
+    folder_id: str | None = None
 
 
 @dataclass(frozen=True)
 class SharedGallery:
+    project_id: str
     project_title: str
     event_type: str
     photographs: list[SharedPhotograph]
@@ -48,6 +50,7 @@ class SharedGallery:
     #: the page can say which it is instead of leaving somebody to wonder why
     #: there is a watermark on it.
     hands_over_originals: bool
+    allow_downloads: bool = False
 
 
 class ViewSharedGallery:
@@ -108,8 +111,11 @@ class ViewSharedGallery:
             if link.url:
                 photographs.append(
                     SharedPhotograph(
-                        id=str(original.id), filename=original.filename, url=link.url,
+                        id=str(original.id),
+                        filename=original.filename,
+                        url=link.url,
                         content_type=link.content_type,
+                        folder_id=str(original.folder_id) if original.folder_id else None,
                     )
                 )
 
@@ -117,9 +123,11 @@ class ViewSharedGallery:
         await self._shares.update(share)
 
         return SharedGallery(
+            project_id=str(project.id),
             project_title=project.title,
             event_type=project.event_type,
             photographs=photographs,
             expires_at=share.expires_at,
             hands_over_originals=project.hands_over_originals(settled=settled),
+            allow_downloads=project.allow_downloads,
         )

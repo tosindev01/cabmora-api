@@ -156,6 +156,7 @@ class ProjectSettingsModel(Base):
     allow_guest_reshare: Mapped[bool] = mapped_column(Boolean, default=True)
     show_social_share: Mapped[bool] = mapped_column(Boolean, default=False)
     assigned_team_member_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    gallery_design_json: Mapped[str] = mapped_column(Text, default="{}")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

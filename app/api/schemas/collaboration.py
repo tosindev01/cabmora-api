@@ -505,3 +505,100 @@ class ProjectLogisticsResponse(BaseModel):
     deadline_level: Literal["critical", "warning", "on_track", "completed", "none"] = "none"
     deadline_warning: str = ""
     weather: NextProjectWeatherDto | None = None
+
+
+class GalleryDesignDto(BaseModel):
+    project_id: str
+    look_and_feel: Literal[
+        "classic",
+        "fine",
+        "minimal",
+        "airy",
+        "spotlight",
+        "editorial",
+        "expressive",
+        "folk",
+        "soft",
+        "storyline",
+        "organized",
+        "curated",
+    ] = "classic"
+    color_palette: Literal[
+        "noir-gold",
+        "ivory-forest",
+        "warm-sand",
+        "obsidian-silver",
+        "espresso-cream",
+        "slate-mist",
+        "champagne-noir",
+        "sage-linen",
+        "pure-white",
+        "midnight-ink",
+    ] = "noir-gold"
+    cover_style: Literal["framed", "full-bleed", "split", "minimal"] = "framed"
+    scene_header_style: Literal["editorial", "centered", "minimal", "banner"] = "editorial"
+    grid_style: Literal["masonry", "editorial", "uniform", "large"] = "editorial"
+    cover_asset_id: str | None = None
+    gallery_title: str = ""
+    gallery_subtitle: str = "Gallery by Cabmora Media"
+    event_date_label: str = ""
+    welcome_note: str = ""
+    status: Literal["offline", "live"] = "offline"
+    allow_guest_comments: bool = True
+    allow_favorites: bool = True
+    template_name: str = ""
+
+
+class GalleryDesignUpdateRequest(BaseModel):
+    look_and_feel: Literal[
+        "classic",
+        "fine",
+        "minimal",
+        "airy",
+        "spotlight",
+        "editorial",
+        "expressive",
+        "folk",
+        "soft",
+        "storyline",
+        "organized",
+        "curated",
+    ] = "classic"
+    color_palette: Literal[
+        "noir-gold",
+        "ivory-forest",
+        "warm-sand",
+        "obsidian-silver",
+        "espresso-cream",
+        "slate-mist",
+        "champagne-noir",
+        "sage-linen",
+        "pure-white",
+        "midnight-ink",
+    ] = "noir-gold"
+    cover_style: Literal["framed", "full-bleed", "split", "minimal"] = "framed"
+    scene_header_style: Literal["editorial", "centered", "minimal", "banner"] = "editorial"
+    grid_style: Literal["masonry", "editorial", "uniform", "large"] = "editorial"
+    cover_asset_id: str | None = None
+    gallery_title: str = ""
+    gallery_subtitle: str = "Gallery by Cabmora Media"
+    event_date_label: str = ""
+    welcome_note: str = ""
+    status: Literal["offline", "live"] = "offline"
+    allow_guest_comments: bool = True
+    allow_favorites: bool = True
+    template_name: str = ""
+
+
+class SendGalleryToClientRequest(BaseModel):
+    release_all: bool = True
+    share_label: str = Field(default="Client Gallery", max_length=80)
+    message: str = Field(default="", max_length=2000)
+
+
+class SendGalleryToClientResponse(BaseModel):
+    share_id: str
+    share_url: str
+    released_count: int
+    status: Literal["live"] = "live"
+    notified_message_id: str | None = None

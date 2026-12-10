@@ -20,10 +20,13 @@ from app.api.deps import (
     get_list_my_calls,
     get_list_project_calls,
     get_list_project_tasks,
+    get_manage_shares,
     get_request_project_call,
     get_respond_to_project_call,
     get_update_project_task,
 )
+from app.application.use_cases.sharing.manage_shares import ManageGalleryShares
+from app.infrastructure.models.asset import AssetModel
 from app.domain.services.media_storage import MediaStorage
 from app.core.config import get_settings
 from app.domain.entities.user import UserRole
@@ -71,6 +74,8 @@ from app.api.schemas.collaboration import (
     DirectMessageItemDto,
     DirectMessageSendRequest,
     DirectMessageThreadDto,
+    GalleryDesignDto,
+    GalleryDesignUpdateRequest,
     NewClientNotificationDto,
     NextProjectWeatherDto,
     PendingClientMessageDto,
@@ -79,6 +84,8 @@ from app.api.schemas.collaboration import (
     ProjectSettingsUpdateRequest,
     ScreenSecurityStatusResponse,
     ScreenSecurityViolationRequest,
+    SendGalleryToClientRequest,
+    SendGalleryToClientResponse,
     StudioTeamMemberCreateRequest,
     StudioTeamMemberCreateResponse,
     StudioTeamMemberDto,
@@ -1774,3 +1781,187 @@ async def upsert_project_settings(
 
     await session.commit()
     return _project_settings_to_dto(row)
+
+
+# ── Gallery Design & Send-to-Client Delivery Endpoints (Postgres) ────────────
+
+
+def _parse_gallery_design(
+    project_id: str,
+    raw_json: str | None,
+    proj: ProjectModel | None = None,
+) -> GalleryDesignDto:
+    data: dict = {}
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = {}
+    default_title = proj.title if proj else ""
+    default_date = (
+        proj.event_date.strftime("%B %-d, %Y") if proj and proj.event_date else ""
+    )
+    merged = {
+        "project_id": project_id,
+        "gallery_title": data.get("gallery_title") or default_title,
+        "event_date_label": data.get("event_date_label") or default_date,
+        **{k: v for k, v in data.items() if k not in ("project_id", "gallery_title", "event_date_label")},
+    }
+    if data.get("gallery_title"):
+        merged["gallery_title"] = data["gallery_title"]
+    if data.get("event_date_label"):
+        merged["event_date_label"] = data["event_date_label"]
+    try:
+        return GalleryDesignDto(**merged)
+    except Exception:
+        return GalleryDesignDto(
+            project_id=project_id,
+            gallery_title=default_title,
+            event_date_label=default_date,
+        )
+
+
+@router.get("/projects/{project_id}/gallery-design", response_model=GalleryDesignDto)
+async def get_project_gallery_design(
+    project_id: str,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> GalleryDesignDto:
+    proj = await session.get(ProjectModel, project_id)
+    row = await session.get(ProjectSettingsModel, project_id)
+    return _parse_gallery_design(
+        project_id, row.gallery_design_json if row else None, proj
+    )
+
+
+@router.put("/projects/{project_id}/gallery-design", response_model=GalleryDesignDto)
+async def update_project_gallery_design(
+    project_id: str,
+    body: GalleryDesignUpdateRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> GalleryDesignDto:
+    if actor.role is UserRole.CUSTOMER:
+        raise HTTPException(status_code=403, detail="Only studio creators or admins can edit gallery design.")
+    now = datetime.now(timezone.utc)
+    proj = await session.get(ProjectModel, project_id)
+    row = await session.get(ProjectSettingsModel, project_id)
+    if row is None:
+        row = ProjectSettingsModel(
+            project_id=project_id,
+            updated_at=now,
+        )
+        session.add(row)
+
+    payload = body.model_dump()
+    row.gallery_design_json = json.dumps(payload)
+    row.allow_commenting = body.allow_guest_comments
+    row.updated_at = now
+    await session.commit()
+    return _parse_gallery_design(project_id, row.gallery_design_json, proj)
+
+
+@router.post(
+    "/projects/{project_id}/gallery/send-to-client",
+    response_model=SendGalleryToClientResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def send_gallery_to_client(
+    project_id: UUID,
+    body: SendGalleryToClientRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    shares_uc: Annotated[ManageGalleryShares, Depends(get_manage_shares)],
+) -> SendGalleryToClientResponse:
+    """Publish gallery live, release photos, generate share link, and message the customer."""
+    if actor.role is UserRole.CUSTOMER:
+        raise HTTPException(status_code=403, detail="Only studio creators or admins can send galleries.")
+
+    proj = await session.get(ProjectModel, str(project_id))
+    if proj is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    now = datetime.now(timezone.utc)
+    released_count = 0
+    if body.release_all:
+        asset_rows = list(
+            await session.scalars(
+                select(AssetModel).where(
+                    AssetModel.project_id == str(project_id),
+                    AssetModel.kind == "original",
+                    AssetModel.released_at.is_(None),
+                )
+            )
+        )
+        for a in asset_rows:
+            a.released_at = now
+            released_count += 1
+
+    # Mark gallery live and enable sharing on the project
+    proj.allow_client_sharing = True
+    if proj.stage in ("draft", "booked", "shooting", "editing"):
+        proj.stage = "in_review"
+    proj.updated_at = now
+
+    settings_row = await session.get(ProjectSettingsModel, str(project_id))
+    if settings_row is None:
+        settings_row = ProjectSettingsModel(project_id=str(project_id), updated_at=now)
+        session.add(settings_row)
+    current_design = _parse_gallery_design(
+        str(project_id), settings_row.gallery_design_json, proj
+    )
+    updated_design = current_design.model_dump()
+    updated_design["status"] = "live"
+    settings_row.gallery_design_json = json.dumps(updated_design)
+    settings_row.updated_at = now
+    await session.commit()
+
+    # Mint real share link via ManageGalleryShares
+    issued = await shares_uc.create(
+        project_id=project_id,
+        actor=actor,
+        label=body.share_label or "Client Gallery",
+        asset_ids=None,
+    )
+    base = get_settings().public_base_url.rstrip("/")
+    share_url = f"{base}/s/{issued.token}"
+
+    # Drop a real-time message in the project's direct message thread for the customer
+    customer_name = ""
+    customer_email = ""
+    if proj.customer_id:
+        cust = await session.get(UserModel, proj.customer_id)
+        if cust:
+            customer_name = f"{cust.first_name} {cust.last_name}".strip()
+            customer_email = cust.email
+
+    note_prefix = body.message.strip() or (
+        f"Your gallery for \"{proj.title}\" is now live! View your photographs and leave comments directly on any frame."
+    )
+    dm = DirectMessageModel(
+        id=f"dm-{uuid4().hex[:12]}",
+        project_id=str(project_id),
+        project_title=proj.title,
+        customer_id=proj.customer_id,
+        customer_name=customer_name or "Client",
+        customer_email=customer_email,
+        sender_id=str(actor.id),
+        sender_role=actor.role.value if actor.role.value in ("creator", "admin") else "creator",
+        sender_name=actor.full_name or actor.email,
+        body=f"{note_prefix}\n\nOpen Gallery: {share_url}",
+        attachment_url=share_url,
+        read_by_creator=True,
+        read_by_customer=False,
+        created_at=now,
+    )
+    session.add(dm)
+    await session.commit()
+
+    return SendGalleryToClientResponse(
+        share_id=str(issued.share.id),
+        share_url=share_url,
+        released_count=released_count,
+        status="live",
+        notified_message_id=dm.id,
+    )
