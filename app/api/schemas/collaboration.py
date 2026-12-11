@@ -507,6 +507,13 @@ class ProjectLogisticsResponse(BaseModel):
     weather: NextProjectWeatherDto | None = None
 
 
+class GalleryCustomColorsDto(BaseModel):
+    background: str = "#18181b"
+    surface: str = "#27272a"
+    text: str = "#fafaf9"
+    accent: str = "#c8a96e"
+
+
 class GalleryDesignDto(BaseModel):
     project_id: str
     look_and_feel: Literal[
@@ -534,7 +541,9 @@ class GalleryDesignDto(BaseModel):
         "sage-linen",
         "pure-white",
         "midnight-ink",
+        "custom",
     ] = "noir-gold"
+    custom_colors: GalleryCustomColorsDto = Field(default_factory=GalleryCustomColorsDto)
     cover_style: Literal["framed", "full-bleed", "split", "minimal"] = "framed"
     scene_header_style: Literal["editorial", "centered", "minimal", "banner"] = "editorial"
     grid_style: Literal["masonry", "editorial", "uniform", "large"] = "editorial"
@@ -575,7 +584,9 @@ class GalleryDesignUpdateRequest(BaseModel):
         "sage-linen",
         "pure-white",
         "midnight-ink",
+        "custom",
     ] = "noir-gold"
+    custom_colors: GalleryCustomColorsDto = Field(default_factory=GalleryCustomColorsDto)
     cover_style: Literal["framed", "full-bleed", "split", "minimal"] = "framed"
     scene_header_style: Literal["editorial", "centered", "minimal", "banner"] = "editorial"
     grid_style: Literal["masonry", "editorial", "uniform", "large"] = "editorial"
