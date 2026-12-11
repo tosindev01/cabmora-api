@@ -402,6 +402,16 @@ class StudioTeamMemberUpdateRequest(BaseModel):
     status: Literal["active", "pending", "suspended"] | None = None
 
 
+class ProjectTeamAssignmentDto(BaseModel):
+    member_id: str
+    stages: list[str] = Field(default_factory=list)
+    role_note: str = ""
+
+
+class ProjectTeamAssignmentsUpdateRequest(BaseModel):
+    team_assignments: list[ProjectTeamAssignmentDto] = Field(default_factory=list)
+
+
 class ProjectSettingsDto(BaseModel):
     project_id: str
     privacy_level: Literal[
@@ -428,6 +438,7 @@ class ProjectSettingsDto(BaseModel):
     allow_guest_reshare: bool = True
     show_social_share: bool = False
     assigned_team_member_ids: list[str] = Field(default_factory=list)
+    team_assignments: list[ProjectTeamAssignmentDto] = Field(default_factory=list)
 
 
 class ProjectSettingsUpdateRequest(BaseModel):
@@ -455,6 +466,7 @@ class ProjectSettingsUpdateRequest(BaseModel):
     allow_guest_reshare: bool = True
     show_social_share: bool = False
     assigned_team_member_ids: list[str] = Field(default_factory=list)
+    team_assignments: list[ProjectTeamAssignmentDto] | None = None
 
 
 class CommunityFollowersResponse(BaseModel):

@@ -86,6 +86,8 @@ from app.api.schemas.collaboration import (
     ProjectLogisticsResponse,
     ProjectSettingsDto,
     ProjectSettingsUpdateRequest,
+    ProjectTeamAssignmentDto,
+    ProjectTeamAssignmentsUpdateRequest,
     ScreenSecurityStatusResponse,
     ScreenSecurityViolationRequest,
     SendGalleryToClientRequest,
@@ -1733,6 +1735,36 @@ def _project_settings_to_dto(row: ProjectSettingsModel) -> ProjectSettingsDto:
             member_ids = []
     except json.JSONDecodeError:
         member_ids = []
+
+    team_assignments: list[ProjectTeamAssignmentDto] = []
+    try:
+        raw_assignments = json.loads(row.team_stage_assignments_json or "[]")
+        if isinstance(raw_assignments, list):
+            for item in raw_assignments:
+                if isinstance(item, dict) and item.get("member_id"):
+                    stages = item.get("stages")
+                    team_assignments.append(
+                        ProjectTeamAssignmentDto(
+                            member_id=str(item["member_id"]),
+                            stages=[str(s) for s in stages] if isinstance(stages, list) else [],
+                            role_note=str(item.get("role_note") or ""),
+                        )
+                    )
+    except json.JSONDecodeError:
+        team_assignments = []
+
+    # Backfill legacy member_ids into team_assignments when none recorded yet
+    existing_assigned_ids = {a.member_id for a in team_assignments}
+    for mid in member_ids:
+        s_mid = str(mid)
+        if s_mid not in existing_assigned_ids:
+            team_assignments.append(
+                ProjectTeamAssignmentDto(member_id=s_mid, stages=["all"], role_note="")
+            )
+            existing_assigned_ids.add(s_mid)
+
+    merged_member_ids = list(dict.fromkeys([str(m) for m in member_ids] + [a.member_id for a in team_assignments]))
+
     privacy = (
         row.privacy_level
         if row.privacy_level
@@ -1761,7 +1793,8 @@ def _project_settings_to_dto(row: ProjectSettingsModel) -> ProjectSettingsDto:
         allow_sharing=row.allow_sharing,
         allow_guest_reshare=row.allow_guest_reshare,
         show_social_share=row.show_social_share,
-        assigned_team_member_ids=[str(m) for m in member_ids],
+        assigned_team_member_ids=merged_member_ids,
+        team_assignments=team_assignments,
     )
 
 
@@ -1820,8 +1853,43 @@ async def upsert_project_settings(
     row.allow_guest_reshare = body.allow_guest_reshare
     row.show_social_share = body.show_social_share
     row.assigned_team_member_ids_json = json.dumps(body.assigned_team_member_ids)
+    if body.team_assignments is not None:
+        normalized = [a.model_dump() for a in body.team_assignments]
+        row.team_stage_assignments_json = json.dumps(normalized)
+        row.assigned_team_member_ids_json = json.dumps(
+            list(dict.fromkeys([a["member_id"] for a in normalized]))
+        )
     row.updated_at = now
 
+    await session.commit()
+    return _project_settings_to_dto(row)
+
+
+@router.put("/projects/{project_id}/team-assignments", response_model=ProjectSettingsDto)
+async def update_project_team_assignments(
+    project_id: str,
+    body: ProjectTeamAssignmentsUpdateRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ProjectSettingsDto:
+    """Assign team members to a project and/or specific project statuses/stages."""
+    if actor.role is UserRole.CUSTOMER:
+        raise HTTPException(status_code=403, detail="Only studio creators or admins can assign team members.")
+    now = datetime.now(timezone.utc)
+    row = await session.get(ProjectSettingsModel, project_id)
+    if row is None:
+        row = ProjectSettingsModel(
+            project_id=project_id,
+            updated_at=now,
+        )
+        session.add(row)
+
+    normalized = [a.model_dump() for a in body.team_assignments]
+    row.team_stage_assignments_json = json.dumps(normalized)
+    row.assigned_team_member_ids_json = json.dumps(
+        list(dict.fromkeys([a["member_id"] for a in normalized]))
+    )
+    row.updated_at = now
     await session.commit()
     return _project_settings_to_dto(row)
 
