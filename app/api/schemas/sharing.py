@@ -98,5 +98,7 @@ class SharedGalleryResponse(BaseModel):
     allow_comments: bool = True
     allow_downloads: bool = False
     disable_screenshots: bool = True
+    enable_watermarks: bool = True
+    watermark_text: str = "CABMORA"
     design: dict = Field(default_factory=dict)
     comments: list[SharedCommentResponse] = Field(default_factory=list)

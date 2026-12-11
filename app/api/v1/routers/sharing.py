@@ -36,6 +36,7 @@ from app.domain.entities.gallery_share import GalleryShare
 from app.infrastructure.database import get_session
 from app.infrastructure.models.collaboration import ProjectSettingsModel
 from app.infrastructure.models.comment import CommentModel
+from app.infrastructure.models.creator_studio import CreatorStudioModel
 from app.infrastructure.models.folder import FolderModel
 from app.infrastructure.models.gallery_share import GalleryShareModel
 from app.infrastructure.models.project import ProjectModel
@@ -169,9 +170,11 @@ async def view_shared_gallery(
     design: dict = {}
     allow_comments = True
     disable_screenshots = True
+    enable_watermarks = True
     if settings_row is not None:
         allow_comments = bool(settings_row.allow_commenting)
         disable_screenshots = bool(settings_row.disable_screenshots)
+        enable_watermarks = bool(settings_row.enable_watermarks)
         if settings_row.gallery_design_json:
             try:
                 parsed = json.loads(settings_row.gallery_design_json)
@@ -181,6 +184,17 @@ async def view_shared_gallery(
                         allow_comments = bool(parsed["allow_guest_comments"])
             except json.JSONDecodeError:
                 design = {}
+
+    watermark_text = "CABMORA"
+    proj_row = await session.get(ProjectModel, gallery.project_id)
+    if proj_row is not None and proj_row.creator_id:
+        studio_row = await session.get(CreatorStudioModel, proj_row.creator_id)
+        if studio_row and studio_row.studio_name and studio_row.studio_name.strip():
+            watermark_text = studio_row.studio_name.strip()
+        else:
+            creator_user = await session.get(UserModel, proj_row.creator_id)
+            if creator_user and creator_user.full_name.strip():
+                watermark_text = creator_user.full_name.strip()
 
     comments = await _load_shared_comments(session, gallery.project_id) if allow_comments else []
 
@@ -207,6 +221,8 @@ async def view_shared_gallery(
         allow_comments=allow_comments,
         allow_downloads=gallery.allow_downloads,
         disable_screenshots=disable_screenshots,
+        enable_watermarks=enable_watermarks,
+        watermark_text=watermark_text,
         design=design,
         comments=comments,
     )
