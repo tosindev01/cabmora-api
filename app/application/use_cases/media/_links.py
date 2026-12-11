@@ -18,9 +18,9 @@ from app.domain.repositories.invoice_repository import InvoiceRepository
 from app.domain.repositories.media_repository import MediaRepository
 from app.domain.services.media_storage import MediaStorage
 
-#: Long enough to scroll a gallery, short enough that a shared link dies
-#: before it reaches anyone it was not meant for.
-VIEW_TTL = 15 * 60
+#: Long enough for an editing/gallery design session or client viewing afternoon
+#: without expiring mid-session while still keeping links time-bounded.
+VIEW_TTL = 4 * 60 * 60
 
 
 logger = logging.getLogger(__name__)

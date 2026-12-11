@@ -1313,7 +1313,7 @@ async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) 
     if not avatar_key or storage is None:
         return ""
     try:
-        return await storage.presign_download(key=avatar_key, expires_in=900)
+        return await storage.presign_download(key=avatar_key, expires_in=14400)
     except Exception:
         return ""
 

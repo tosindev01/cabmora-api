@@ -196,7 +196,7 @@ async def _avatar_url(user, storage: MediaStorage | None) -> str | None:
     if user.avatar_key is None or storage is None:
         return None
     try:
-        return await storage.presign_download(key=user.avatar_key, expires_in=900)
+        return await storage.presign_download(key=user.avatar_key, expires_in=14400)
     except Exception:
         return None
 

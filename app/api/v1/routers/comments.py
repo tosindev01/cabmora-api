@@ -99,7 +99,7 @@ async def list_comments(
             if item.author_avatar_key not in avatar_cache:
                 try:
                     avatar_cache[item.author_avatar_key] = await storage.presign_download(
-                        key=item.author_avatar_key, expires_in=900
+                        key=item.author_avatar_key, expires_in=14400
                     )
                 except Exception:
                     avatar_cache[item.author_avatar_key] = None
