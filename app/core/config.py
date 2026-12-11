@@ -244,6 +244,18 @@ class Settings(BaseSettings):
         — at which point HttpOnly buys nothing, because nobody needs to steal a
         session they can mint.
         """
+        # Whenever all four Cloudflare R2 credentials are provided, automatically
+        # activate R2 persistent storage even if MEDIA_BACKEND=local was left set.
+        if all(
+            (
+                self.r2_account_id,
+                self.r2_bucket,
+                self.r2_access_key_id,
+                self.r2_secret_access_key,
+            )
+        ):
+            self.media_backend = "r2"
+
         if self.environment == "local":
             # The one check that belongs on *this* side of the early return.
             # The gateway is chosen by whether keys are present, not by the

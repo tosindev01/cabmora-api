@@ -331,14 +331,25 @@ def get_email_sender() -> EmailSender:
 def get_media_storage() -> MediaStorage:
     """The one place the storage backend is chosen.
 
-    Raises rather than returning a broken client when R2 is unconfigured: the
-    API boots fine without credentials (everything else still works), but an
-    upload must fail loudly here rather than hand the browser URLs that go
-    nowhere.
+    Uses Cloudflare R2 whenever `MEDIA_BACKEND=r2` OR whenever all four R2
+    credentials are present in the environment (so adding R2 keys in Railway
+    activates persistent storage immediately even if `MEDIA_BACKEND=local` was
+    left behind from an earlier setup).
+
+    Raises rather than returning a broken client when `MEDIA_BACKEND=r2` is set
+    without credentials.
     """
     settings = get_settings()
-    if settings.media_backend == "r2":
-        if not settings.media_is_configured:
+    has_r2_creds = all(
+        (
+            settings.r2_account_id,
+            settings.r2_bucket,
+            settings.r2_access_key_id,
+            settings.r2_secret_access_key,
+        )
+    )
+    if settings.media_backend == "r2" or has_r2_creds:
+        if not has_r2_creds:
             raise RuntimeError(
                 "Media storage is not configured. Set R2_ACCOUNT_ID, R2_BUCKET, "
                 "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY to enable uploads."
