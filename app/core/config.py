@@ -115,6 +115,13 @@ class Settings(BaseSettings):
     #: cannot be verified, and an unverified callback marks invoices paid.
     stripe_webhook_secret: str | None = None
 
+    #: Optional LLM keys for enhanced natural-language synthesis over the
+    #: strictly user-scoped database snapshot. When unset, the built-in
+    #: deterministic database Q&A engine answers directly from Postgres.
+    gemini_api_key: str | None = None
+    openai_api_key: str | None = None
+    ai_model: str = "gemini-2.0-flash"
+
     #: How often the API sweeps for work nobody is waiting on — previews
     #: still to be made, consultation reminders still to send. Zero turns it
     #: off, for a deployment that runs `scripts.run_scheduled` on a real cron

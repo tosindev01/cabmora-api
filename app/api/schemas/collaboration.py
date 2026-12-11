@@ -71,8 +71,8 @@ class BriefingActionItemResponse(BaseModel):
     kind: str
     title: str
     subtitle: str
-    project_id: UUID | str
-    project_title: str
+    project_id: UUID | str = ""
+    project_title: str = ""
     url: str
     priority: str
 

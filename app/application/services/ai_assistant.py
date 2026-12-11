@@ -1,0 +1,1569 @@
+"""Strictly user-scoped PostgreSQL AI Assistant.
+
+Every query executed here is scoped exclusively to the authenticated `actor`:
+- CUSTOMER: sees ONLY their own projects, their own invoices/payments, their own
+  enquiries, their own messages/calls/comments/released galleries, and the creator
+  assigned to each project they are working on together (strictly project-scoped).
+- CREATOR: sees ONLY projects they own or are a member of, clients on those
+  projects, enquiries/bookings assigned to them, invoices they issued or linked
+  to their projects, their own messages/tasks/comments/calls/assets/team/referrals.
+- ADMIN: sees studio-wide operational data (never passwords or secrets).
+
+No other user's data is ever fetched or exposed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import re
+from typing import Any, Awaitable, Callable
+
+import httpx
+from sqlalchemy import desc, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.schemas.collaboration import (
+    BriefingActionItemResponse,
+    BriefingChatResponse,
+    NewClientNotificationDto,
+    PendingClientMessageDto,
+)
+from app.core.config import get_settings
+from app.domain.entities.user import User, UserRole
+from app.infrastructure.models.asset import AssetModel, StoredObjectModel
+from app.infrastructure.models.collaboration import (
+    CommunityCollaborationModel,
+    CommunityFollowerModel,
+    CommunityPostModel,
+    CreatorReferralModel,
+    DirectMessageModel,
+    ProjectCallModel,
+    ProjectSettingsModel,
+    ProjectTaskModel,
+    StudioTeamMemberModel,
+)
+from app.infrastructure.models.comment import CommentModel
+from app.infrastructure.models.creator_studio import BookingRequestModel, CreatorStudioModel
+from app.infrastructure.models.enquiry import EnquiryModel
+from app.infrastructure.models.folder import FolderModel
+from app.infrastructure.models.invoice import (
+    InvoiceLineItemModel,
+    InvoiceModel,
+    PaymentModel,
+)
+from app.infrastructure.models.project import ProjectMemberModel, ProjectModel
+from app.infrastructure.models.user import UserModel
+
+
+def _fmt_money(minor: int | None, currency: str = "GBP") -> str:
+    if minor is None:
+        return "Not set"
+    sym = {"GBP": "£", "USD": "$", "EUR": "€", "NGN": "₦"}.get((currency or "GBP").upper(), f"{currency} ")
+    return f"{sym}{minor / 100:,.2f}"
+
+
+def _fmt_date(d: Any) -> str:
+    if d is None:
+        return "TBD"
+    try:
+        return d.strftime("%d %b %Y")
+    except Exception:
+        return str(d)
+
+
+def _fmt_dt(dt: datetime | None) -> str:
+    if dt is None:
+        return "TBD"
+    try:
+        return dt.strftime("%d %b %Y at %H:%M UTC")
+    except Exception:
+        return str(dt)
+
+
+def _stage_label(stage: str) -> str:
+    return {
+        "draft": "Draft",
+        "booked": "Booked",
+        "shooting": "Shooting",
+        "editing": "Editing",
+        "in_review": "In Review",
+        "delivered": "Delivered",
+        "closed": "Closed",
+    }.get(stage, stage.replace("_", " ").title())
+
+
+def _stage_progress(stage: str) -> int:
+    return {
+        "draft": 10,
+        "booked": 25,
+        "shooting": 45,
+        "editing": 65,
+        "in_review": 85,
+        "delivered": 100,
+        "closed": 100,
+    }.get(stage, 0)
+
+
+@dataclass
+class ScopedProjectView:
+    id: str
+    title: str
+    event_type: str
+    stage: str
+    progress: int
+    location: str
+    event_date: str
+    deadline: str
+    price_minor: int | None
+    currency: str
+    description: str
+    customer_id: str | None
+    customer_name: str | None
+    customer_email: str | None
+    creator_id: str | None
+    creator_name: str | None
+    creator_studio_name: str | None
+    creator_email: str | None
+    creator_phone: str | None
+    allow_downloads: bool
+    watermark_policy: str
+    approved_at: str | None
+    total_assets: int = 0
+    released_assets: int = 0
+    scene_names: list[str] = field(default_factory=list)
+    gallery_status: str = "offline"
+    open_tasks: int = 0
+    completed_tasks: int = 0
+    open_comments: int = 0
+    unread_messages: int = 0
+    billed_minor: int = 0
+    paid_minor: int = 0
+    outstanding_minor: int = 0
+    logistics: dict[str, Any] | None = None
+
+
+@dataclass
+class ScopedInvoiceView:
+    id: str
+    number: str
+    project_id: str
+    project_title: str
+    status: str
+    currency: str
+    total_minor: int
+    paid_minor: int
+    balance_minor: int
+    due_at: str
+    counterparty_name: str
+
+
+@dataclass
+class UserDatabaseContext:
+    actor: User
+    studio: CreatorStudioModel | None = None
+    projects: list[ScopedProjectView] = field(default_factory=list)
+    invoices: list[ScopedInvoiceView] = field(default_factory=list)
+    tasks: list[ProjectTaskModel] = field(default_factory=list)
+    messages: list[DirectMessageModel] = field(default_factory=list)
+    comments: list[dict[str, Any]] = field(default_factory=list)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    enquiries: list[EnquiryModel] = field(default_factory=list)
+    studio_bookings: list[BookingRequestModel] = field(default_factory=list)
+    team_members: list[StudioTeamMemberModel] = field(default_factory=list)
+    referrals: list[CreatorReferralModel] = field(default_factory=list)
+    community_posts: list[CommunityPostModel] = field(default_factory=list)
+    community_followers_count: int = 0
+    community_collabs: list[CommunityCollaborationModel] = field(default_factory=list)
+    storage_bytes: int = 0
+    total_uploaded_files: int = 0
+
+
+async def load_user_database_context(
+    session: AsyncSession,
+    actor: User,
+    logistics_builder: Callable[[ProjectModel, str], Awaitable[Any]] | None = None,
+) -> UserDatabaseContext:
+    """Load ONLY the database rows belonging to `actor` (strict per-user isolation)."""
+    uid = str(actor.id)
+    ctx = UserDatabaseContext(actor=actor)
+
+    # 1. Projects strictly scoped to actor's role & ownership
+    if actor.role is UserRole.CUSTOMER:
+        project_rows = list(
+            await session.scalars(
+                select(ProjectModel)
+                .where(ProjectModel.customer_id == uid)
+                .order_by(desc(ProjectModel.created_at))
+            )
+        )
+    elif actor.role is UserRole.CREATOR:
+        member_proj_ids = list(
+            await session.scalars(
+                select(ProjectMemberModel.project_id).where(ProjectMemberModel.user_id == uid)
+            )
+        )
+        conds = [ProjectModel.creator_id == uid]
+        if member_proj_ids:
+            conds.append(ProjectModel.id.in_(member_proj_ids))
+        project_rows = list(
+            await session.scalars(
+                select(ProjectModel)
+                .where(or_(*conds))
+                .order_by(desc(ProjectModel.created_at))
+            )
+        )
+    elif actor.role is UserRole.COORDINATOR:
+        member_proj_ids = list(
+            await session.scalars(
+                select(ProjectMemberModel.project_id).where(ProjectMemberModel.user_id == uid)
+            )
+        )
+        project_rows = (
+            list(
+                await session.scalars(
+                    select(ProjectModel)
+                    .where(ProjectModel.id.in_(member_proj_ids))
+                    .order_by(desc(ProjectModel.created_at))
+                )
+            )
+            if member_proj_ids
+            else []
+        )
+    else:
+        # ADMIN
+        project_rows = list(
+            await session.scalars(
+                select(ProjectModel).order_by(desc(ProjectModel.created_at)).limit(100)
+            )
+        )
+
+    project_ids = [p.id for p in project_rows]
+    project_by_id = {p.id: p for p in project_rows}
+
+    # 2. Load ONLY the counterparty users attached to THESE projects
+    related_user_ids: set[str] = {uid}
+    for p in project_rows:
+        if p.customer_id:
+            related_user_ids.add(p.customer_id)
+        if p.creator_id:
+            related_user_ids.add(p.creator_id)
+    user_rows = (
+        list(await session.scalars(select(UserModel).where(UserModel.id.in_(related_user_ids))))
+        if related_user_ids
+        else []
+    )
+    users_by_id = {u.id: u for u in user_rows}
+
+    # Studio profile for actor (if creator) AND for creators assigned to customer's projects
+    studio_user_ids = {p.creator_id for p in project_rows if p.creator_id}
+    if actor.role in (UserRole.CREATOR, UserRole.ADMIN):
+        studio_user_ids.add(uid)
+    studio_rows = (
+        list(
+            await session.scalars(
+                select(CreatorStudioModel).where(CreatorStudioModel.user_id.in_(studio_user_ids))
+            )
+        )
+        if studio_user_ids
+        else []
+    )
+    studios_by_user = {s.user_id: s for s in studio_rows}
+    ctx.studio = studios_by_user.get(uid)
+
+    # 3. Assets, folders & gallery design strictly for `project_ids`
+    assets_by_project: dict[str, list[AssetModel]] = {}
+    folders_by_project: dict[str, list[str]] = {}
+    gallery_status_by_project: dict[str, str] = {}
+
+    if project_ids:
+        asset_rows = list(
+            await session.scalars(
+                select(AssetModel).where(
+                    AssetModel.project_id.in_(project_ids),
+                    AssetModel.kind == "original",
+                )
+            )
+        )
+        for a in asset_rows:
+            if actor.role is UserRole.CUSTOMER and a.released_at is None:
+                # Customers never see unreleased assets
+                continue
+            assets_by_project.setdefault(a.project_id, []).append(a)
+
+        # Storage footprint for creator/admin (only their own assets)
+        if actor.role in (UserRole.CREATOR, UserRole.ADMIN):
+            hashes = {a.content_hash for a in asset_rows if a.content_hash}
+            ctx.total_uploaded_files = len(asset_rows)
+            if hashes:
+                total_b = await session.scalar(
+                    select(func.coalesce(func.sum(StoredObjectModel.byte_size), 0)).where(
+                        StoredObjectModel.content_hash.in_(hashes)
+                    )
+                )
+                ctx.storage_bytes = int(total_b or 0)
+
+        folder_rows = list(
+            await session.scalars(
+                select(FolderModel)
+                .where(FolderModel.project_id.in_(project_ids))
+                .order_by(FolderModel.position.asc())
+            )
+        )
+        for f in folder_rows:
+            folders_by_project.setdefault(f.project_id, []).append(f.name)
+
+        settings_rows = list(
+            await session.scalars(
+                select(ProjectSettingsModel).where(ProjectSettingsModel.project_id.in_(project_ids))
+            )
+        )
+        for sr in settings_rows:
+            if sr.gallery_design_json:
+                try:
+                    gd = json.loads(sr.gallery_design_json)
+                    if isinstance(gd, dict) and gd.get("status") in ("live", "offline"):
+                        gallery_status_by_project[sr.project_id] = str(gd["status"])
+                except json.JSONDecodeError:
+                    pass
+
+    # 4. Tasks strictly scoped to actor's projects / assignments
+    if project_ids or actor.role in (UserRole.CREATOR, UserRole.ADMIN):
+        task_conds = []
+        if project_ids:
+            task_conds.append(ProjectTaskModel.project_id.in_(project_ids))
+        if actor.role is UserRole.CREATOR:
+            task_conds.append(ProjectTaskModel.assignee_id == uid)
+            task_conds.append(ProjectTaskModel.created_by == uid)
+        if task_conds:
+            ctx.tasks = list(
+                await session.scalars(
+                    select(ProjectTaskModel)
+                    .where(or_(*task_conds))
+                    .order_by(ProjectTaskModel.due_at.asc().nulls_last(), desc(ProjectTaskModel.created_at))
+                    .limit(100)
+                )
+            )
+
+    # 5. Comments strictly scoped to actor's projects
+    if project_ids:
+        comment_rows = list(
+            await session.scalars(
+                select(CommentModel)
+                .where(CommentModel.project_id.in_(project_ids))
+                .order_by(desc(CommentModel.created_at))
+                .limit(100)
+            )
+        )
+        extra_authors = {c.author_id for c in comment_rows if c.author_id not in users_by_id}
+        if extra_authors:
+            extra_users = list(
+                await session.scalars(select(UserModel).where(UserModel.id.in_(extra_authors)))
+            )
+            for u in extra_users:
+                users_by_id[u.id] = u
+        for c in comment_rows:
+            author = users_by_id.get(c.author_id)
+            author_name = f"{author.first_name} {author.last_name}".strip() if author else "Member"
+            body_text = c.body
+            if body_text.startswith("[") and "] " in body_text[:80]:
+                end_i = body_text.index("] ")
+                author_name = body_text[1:end_i].strip() or author_name
+                body_text = body_text[end_i + 2 :]
+            ctx.comments.append(
+                {
+                    "id": c.id,
+                    "project_id": c.project_id,
+                    "project_title": project_by_id[c.project_id].title if c.project_id in project_by_id else "Project",
+                    "asset_id": c.asset_id,
+                    "author_name": author_name,
+                    "author_role": author.role if author else "customer",
+                    "body": body_text,
+                    "kind": c.kind,
+                    "resolved": c.resolved_at is not None,
+                    "created_at": _fmt_dt(c.created_at),
+                }
+            )
+
+    # 6. Direct messages strictly scoped to actor
+    if actor.role is UserRole.CUSTOMER:
+        msg_conds = [DirectMessageModel.customer_id == uid]
+        if project_ids:
+            msg_conds.append(DirectMessageModel.project_id.in_(project_ids))
+        ctx.messages = list(
+            await session.scalars(
+                select(DirectMessageModel)
+                .where(or_(*msg_conds))
+                .order_by(desc(DirectMessageModel.created_at))
+                .limit(100)
+            )
+        )
+    elif actor.role is UserRole.CREATOR:
+        msg_conds = [DirectMessageModel.sender_id == uid]
+        if project_ids:
+            msg_conds.append(DirectMessageModel.project_id.in_(project_ids))
+        ctx.messages = list(
+            await session.scalars(
+                select(DirectMessageModel)
+                .where(or_(*msg_conds))
+                .order_by(desc(DirectMessageModel.created_at))
+                .limit(100)
+            )
+        )
+    elif actor.role is UserRole.ADMIN:
+        ctx.messages = list(
+            await session.scalars(
+                select(DirectMessageModel)
+                .order_by(desc(DirectMessageModel.created_at))
+                .limit(100)
+            )
+        )
+
+    # 7. Calls strictly scoped to actor
+    call_conds = [
+        ProjectCallModel.requester_id == uid,
+        ProjectCallModel.recipient_id == uid,
+    ]
+    if project_ids:
+        call_conds.append(ProjectCallModel.project_id.in_(project_ids))
+    call_rows = list(
+        await session.scalars(
+            select(ProjectCallModel)
+            .where(or_(*call_conds))
+            .order_by(desc(ProjectCallModel.proposed_at))
+            .limit(50)
+        )
+    )
+    for cl in call_rows:
+        ctx.calls.append(
+            {
+                "id": cl.id,
+                "project_id": cl.project_id,
+                "project_title": project_by_id[cl.project_id].title if cl.project_id in project_by_id else "Project",
+                "title": cl.title,
+                "status": cl.status,
+                "proposed_at": _fmt_dt(cl.proposed_at),
+                "duration_minutes": cl.duration_minutes,
+                "meeting_url": cl.meeting_url,
+                "notes": cl.notes,
+            }
+        )
+
+    # 8. Invoices & Payments strictly scoped to actor
+    if actor.role is UserRole.CUSTOMER:
+        inv_rows = list(
+            await session.scalars(
+                select(InvoiceModel)
+                .where(InvoiceModel.customer_id == uid)
+                .order_by(desc(InvoiceModel.created_at))
+            )
+        )
+    elif actor.role is UserRole.CREATOR:
+        inv_conds = [InvoiceModel.issued_by_id == uid]
+        if project_ids:
+            inv_conds.append(InvoiceModel.project_id.in_(project_ids))
+        inv_rows = list(
+            await session.scalars(
+                select(InvoiceModel)
+                .where(or_(*inv_conds))
+                .order_by(desc(InvoiceModel.created_at))
+            )
+        )
+    elif actor.role is UserRole.ADMIN:
+        inv_rows = list(
+            await session.scalars(
+                select(InvoiceModel).order_by(desc(InvoiceModel.created_at)).limit(100)
+            )
+        )
+    else:
+        inv_rows = []
+
+    inv_ids = [inv.id for inv in inv_rows]
+    totals_by_inv: dict[str, int] = {}
+    paid_by_inv: dict[str, int] = {}
+    if inv_ids:
+        li_rows = list(
+            await session.scalars(
+                select(InvoiceLineItemModel).where(InvoiceLineItemModel.invoice_id.in_(inv_ids))
+            )
+        )
+        for li in li_rows:
+            totals_by_inv[li.invoice_id] = totals_by_inv.get(li.invoice_id, 0) + (
+                li.quantity * li.unit_amount_minor
+            )
+        pay_rows = list(
+            await session.scalars(
+                select(PaymentModel).where(
+                    PaymentModel.invoice_id.in_(inv_ids),
+                    PaymentModel.status == "confirmed",
+                )
+            )
+        )
+        for py in pay_rows:
+            paid_by_inv[py.invoice_id] = paid_by_inv.get(py.invoice_id, 0) + py.amount_minor
+
+    billed_by_proj: dict[str, int] = {}
+    paid_by_proj: dict[str, int] = {}
+    for inv in inv_rows:
+        total_m = totals_by_inv.get(inv.id, 0)
+        paid_m = paid_by_inv.get(inv.id, 0)
+        bal_m = max(0, total_m - paid_m) if inv.status != "void" else 0
+        if inv.status not in ("draft", "void"):
+            billed_by_proj[inv.project_id] = billed_by_proj.get(inv.project_id, 0) + total_m
+            paid_by_proj[inv.project_id] = paid_by_proj.get(inv.project_id, 0) + paid_m
+        p_row = project_by_id.get(inv.project_id)
+        if actor.role is UserRole.CUSTOMER:
+            cr_user = users_by_id.get(p_row.creator_id) if (p_row and p_row.creator_id) else None
+            counterparty = f"{cr_user.first_name} {cr_user.last_name}".strip() if cr_user else "Cabmora Studio"
+        else:
+            cu_user = users_by_id.get(inv.customer_id)
+            counterparty = f"{cu_user.first_name} {cu_user.last_name}".strip() if cu_user else "Client"
+        ctx.invoices.append(
+            ScopedInvoiceView(
+                id=inv.id,
+                number=inv.number or "DRAFT",
+                project_id=inv.project_id,
+                project_title=p_row.title if p_row else "Studio Project",
+                status=inv.status,
+                currency=inv.currency or "GBP",
+                total_minor=total_m,
+                paid_minor=paid_m,
+                balance_minor=bal_m,
+                due_at=_fmt_date(inv.due_at),
+                counterparty_name=counterparty,
+            )
+        )
+
+    # 9. Enquiries / Bookings strictly scoped to actor
+    if actor.role is UserRole.CUSTOMER:
+        ctx.enquiries = list(
+            await session.scalars(
+                select(EnquiryModel)
+                .where(
+                    or_(
+                        EnquiryModel.customer_id == uid,
+                        func.lower(EnquiryModel.email) == actor.email.lower(),
+                    )
+                )
+                .order_by(desc(EnquiryModel.created_at))
+                .limit(30)
+            )
+        )
+    elif actor.role is UserRole.CREATOR:
+        enq_conds = [EnquiryModel.assigned_to == uid]
+        if project_ids:
+            enq_conds.append(EnquiryModel.converted_project_id.in_(project_ids))
+        ctx.enquiries = list(
+            await session.scalars(
+                select(EnquiryModel)
+                .where(or_(*enq_conds))
+                .order_by(desc(EnquiryModel.created_at))
+                .limit(50)
+            )
+        )
+        ctx.studio_bookings = list(
+            await session.scalars(
+                select(BookingRequestModel)
+                .where(BookingRequestModel.creator_id == uid)
+                .order_by(desc(BookingRequestModel.created_at))
+                .limit(50)
+            )
+        )
+    elif actor.role is UserRole.ADMIN:
+        ctx.enquiries = list(
+            await session.scalars(
+                select(EnquiryModel).order_by(desc(EnquiryModel.created_at)).limit(50)
+            )
+        )
+
+    # 10. Creator-only private tables (Team, Referrals, Community) — NEVER loaded for customers
+    if actor.role in (UserRole.CREATOR, UserRole.ADMIN):
+        team_stmt = select(StudioTeamMemberModel).order_by(desc(StudioTeamMemberModel.created_at))
+        if actor.role is UserRole.CREATOR:
+            team_stmt = team_stmt.where(StudioTeamMemberModel.owner_id == uid)
+        ctx.team_members = list(await session.scalars(team_stmt.limit(50)))
+
+        ctx.referrals = list(
+            await session.scalars(
+                select(CreatorReferralModel)
+                .where(CreatorReferralModel.creator_id == uid)
+                .order_by(desc(CreatorReferralModel.created_at))
+                .limit(50)
+            )
+        )
+        ctx.community_posts = list(
+            await session.scalars(
+                select(CommunityPostModel)
+                .where(CommunityPostModel.creator_id == uid)
+                .order_by(desc(CommunityPostModel.created_at))
+                .limit(20)
+            )
+        )
+        ctx.community_followers_count = int(
+            (
+                await session.scalar(
+                    select(func.count(CommunityFollowerModel.id)).where(
+                        CommunityFollowerModel.creator_id == uid
+                    )
+                )
+            )
+            or 0
+        )
+        ctx.community_collabs = list(
+            await session.scalars(
+                select(CommunityCollaborationModel)
+                .where(CommunityCollaborationModel.target_creator_id == uid)
+                .order_by(desc(CommunityCollaborationModel.created_at))
+                .limit(20)
+            )
+        )
+
+    # 11. Assemble ScopedProjectView list (with live weather/distance/deadline for top active projects)
+    tasks_by_proj: dict[str, list[ProjectTaskModel]] = {}
+    for t in ctx.tasks:
+        tasks_by_proj.setdefault(t.project_id, []).append(t)
+
+    comments_by_proj: dict[str, list[dict[str, Any]]] = {}
+    for cm in ctx.comments:
+        comments_by_proj.setdefault(cm["project_id"], []).append(cm)
+
+    msgs_by_proj: dict[str, list[DirectMessageModel]] = {}
+    for m in ctx.messages:
+        msgs_by_proj.setdefault(m.project_id, []).append(m)
+
+    for idx, p in enumerate(project_rows):
+        cust = users_by_id.get(p.customer_id) if p.customer_id else None
+        cr = users_by_id.get(p.creator_id) if p.creator_id else None
+        cr_studio = studios_by_user.get(p.creator_id) if p.creator_id else None
+
+        p_assets = assets_by_project.get(p.id, [])
+        p_tasks = tasks_by_proj.get(p.id, [])
+        p_comments = comments_by_proj.get(p.id, [])
+        p_msgs = msgs_by_proj.get(p.id, [])
+        is_cust = actor.role is UserRole.CUSTOMER
+        unread_count = sum(
+            1 for m in p_msgs if (not m.read_by_customer if is_cust else not m.read_by_creator)
+        )
+
+        cust_full = f"{cust.first_name} {cust.last_name}".strip() if cust else None
+        cr_full = f"{cr.first_name} {cr.last_name}".strip() if cr else None
+
+        log_dict: dict[str, Any] | None = None
+        if logistics_builder is not None and idx < 5:
+            try:
+                log_obj = await logistics_builder(p, cust_full or "Studio Client")
+                log_dict = {
+                    "location": log_obj.location,
+                    "venue_distance_km": log_obj.venue_distance_km,
+                    "venue_travel_time": log_obj.venue_travel_time,
+                    "deadline_iso": log_obj.deadline_iso,
+                    "deadline_warning": log_obj.deadline_warning,
+                    "deadline_level": log_obj.deadline_level,
+                    "hours_remaining": log_obj.hours_remaining,
+                    "days_until_shoot": log_obj.days_until_shoot,
+                    "weather": (
+                        {
+                            "temp_c": log_obj.weather.temp_c,
+                            "temp_f": log_obj.weather.temp_f,
+                            "condition": log_obj.weather.condition,
+                            "wind_kmh": log_obj.weather.wind_kmh,
+                            "drone_status": log_obj.weather.drone_status,
+                            "golden_hour": log_obj.weather.golden_hour,
+                        }
+                        if log_obj.weather
+                        else None
+                    ),
+                }
+            except Exception:
+                log_dict = None
+
+        billed_m = billed_by_proj.get(p.id, 0)
+        paid_m = paid_by_proj.get(p.id, 0)
+        ctx.projects.append(
+            ScopedProjectView(
+                id=p.id,
+                title=p.title,
+                event_type=p.event_type,
+                stage=p.stage,
+                progress=_stage_progress(p.stage),
+                location=p.location or "",
+                event_date=_fmt_date(p.event_date),
+                deadline=_fmt_date(p.deadline),
+                price_minor=p.price_minor,
+                currency=p.currency or "GBP",
+                description=p.description or "",
+                customer_id=p.customer_id,
+                customer_name=cust_full,
+                customer_email=cust.email if (cust and actor.role is not UserRole.CUSTOMER) else None,
+                creator_id=p.creator_id,
+                creator_name=cr_full or (cr_studio.studio_name if cr_studio else "Cabmora Studio"),
+                creator_studio_name=cr_studio.studio_name if cr_studio else None,
+                creator_email=(cr_studio.primary_email if (cr_studio and cr_studio.primary_email) else (cr.email if cr else None)),
+                creator_phone=(cr_studio.phone if (cr_studio and cr_studio.phone) else (cr.phone if cr else None)),
+                allow_downloads=p.allow_downloads,
+                watermark_policy=p.watermark_policy,
+                approved_at=_fmt_dt(p.approved_at) if p.approved_at else None,
+                total_assets=len(p_assets),
+                released_assets=sum(1 for a in p_assets if a.released_at is not None),
+                scene_names=folders_by_project.get(p.id, []),
+                gallery_status=gallery_status_by_project.get(p.id, "offline"),
+                open_tasks=sum(1 for t in p_tasks if t.status != "completed"),
+                completed_tasks=sum(1 for t in p_tasks if t.status == "completed"),
+                open_comments=sum(1 for cm in p_comments if not cm["resolved"]),
+                unread_messages=unread_count,
+                billed_minor=billed_m,
+                paid_minor=paid_m,
+                outstanding_minor=max(0, billed_m - paid_m),
+                logistics=log_dict,
+            )
+        )
+
+    return ctx
+
+
+def _build_llm_snapshot(ctx: UserDatabaseContext) -> dict[str, Any]:
+    """Serialize ONLY `ctx` (which is already strictly scoped to `ctx.actor`) for optional LLM synthesis."""
+    is_cust = ctx.actor.role is UserRole.CUSTOMER
+    snap: dict[str, Any] = {
+        "signed_in_user": {
+            "name": ctx.actor.full_name or ctx.actor.email,
+            "email": ctx.actor.email,
+            "role": ctx.actor.role.value,
+            "phone": ctx.actor.phone,
+            "whatsapp": ctx.actor.whatsapp,
+        },
+        "projects": [
+            {
+                "id": p.id,
+                "title": p.title,
+                "event_type": p.event_type,
+                "stage": _stage_label(p.stage),
+                "progress_percent": p.progress,
+                "location": p.location or "TBD",
+                "event_date": p.event_date,
+                "deadline": p.deadline,
+                "price": _fmt_money(p.price_minor, p.currency),
+                "description": p.description[:300],
+                **(
+                    {
+                        "creator_on_this_project": p.creator_name,
+                        "creator_studio": p.creator_studio_name,
+                        "creator_contact_email": p.creator_email,
+                        "creator_contact_phone": p.creator_phone,
+                    }
+                    if is_cust
+                    else {
+                        "client_name": p.customer_name,
+                        "client_email": p.customer_email,
+                    }
+                ),
+                "gallery_status": p.gallery_status,
+                "photos_ready_for_client": p.released_assets,
+                "total_photos_uploaded": p.total_assets,
+                "scenes": p.scene_names,
+                "allow_downloads": p.allow_downloads,
+                "watermark_policy": p.watermark_policy,
+                "open_tasks": p.open_tasks,
+                "completed_tasks": p.completed_tasks,
+                "open_comments": p.open_comments,
+                "unread_messages": p.unread_messages,
+                "billed": _fmt_money(p.billed_minor, p.currency),
+                "paid": _fmt_money(p.paid_minor, p.currency),
+                "outstanding": _fmt_money(p.outstanding_minor, p.currency),
+                "logistics": p.logistics,
+            }
+            for p in ctx.projects[:20]
+        ],
+        "invoices": [
+            {
+                "number": inv.number,
+                "project": inv.project_title,
+                "counterparty": inv.counterparty_name,
+                "status": inv.status,
+                "total": _fmt_money(inv.total_minor, inv.currency),
+                "paid": _fmt_money(inv.paid_minor, inv.currency),
+                "balance_due": _fmt_money(inv.balance_minor, inv.currency),
+                "due_date": inv.due_at,
+            }
+            for inv in ctx.invoices[:20]
+        ],
+        "recent_messages": [
+            {
+                "project": m.project_title,
+                "from": m.sender_name,
+                "role": m.sender_role,
+                "body": m.body[:240],
+                "sent_at": _fmt_dt(m.created_at),
+                "unread": (not m.read_by_customer) if is_cust else (not m.read_by_creator),
+            }
+            for m in ctx.messages[:15]
+        ],
+        "recent_comments": ctx.comments[:15],
+        "calls": ctx.calls[:10],
+        "tasks": [
+            {
+                "project_id": t.project_id,
+                "title": t.title,
+                "status": t.status,
+                "priority": t.priority,
+                "due_at": _fmt_date(t.due_at),
+            }
+            for t in ctx.tasks[:20]
+        ],
+    }
+    if not is_cust:
+        snap["enquiries"] = [
+            {
+                "client": f"{e.first_name} {e.last_name}".strip(),
+                "email": e.email,
+                "event_type": e.event_type,
+                "event_date": _fmt_date(e.event_date),
+                "status": e.status,
+                "message": e.message[:200],
+            }
+            for e in ctx.enquiries[:15]
+        ]
+        snap["studio_bookings"] = [
+            {
+                "client": b.client_name,
+                "service": b.service_title or b.event_type,
+                "preferred_date": b.preferred_date,
+                "location": b.location,
+                "budget": b.budget_range,
+                "status": b.status,
+            }
+            for b in ctx.studio_bookings[:15]
+        ]
+        snap["team_members"] = [
+            {"name": tm.full_name, "email": tm.email, "role": tm.role, "status": tm.status}
+            for tm in ctx.team_members[:15]
+        ]
+        snap["referrals_count"] = len(ctx.referrals)
+        snap["storage_mb"] = round(ctx.storage_bytes / (1024 * 1024), 2)
+        snap["total_uploaded_files"] = ctx.total_uploaded_files
+    else:
+        snap["my_enquiries"] = [
+            {
+                "event_type": e.event_type,
+                "event_date": _fmt_date(e.event_date),
+                "status": e.status,
+                "message": e.message[:200],
+            }
+            for e in ctx.enquiries[:10]
+        ]
+    return snap
+
+
+async def _try_llm_reply(ctx: UserDatabaseContext, question: str) -> str | None:
+    """Optional LLM synthesis over the strictly user-scoped snapshot if an API key is configured."""
+    settings = get_settings()
+    if not settings.gemini_api_key and not settings.openai_api_key:
+        return None
+
+    role_rule = (
+        "You are assisting a signed-in CUSTOMER on Cabmora. Answer ONLY about their own "
+        "account, bookings, invoices, and the specific project(s) they are working on with "
+        "their assigned creator. Never reveal or speculate about any other user or any "
+        "creator's other clients/business data."
+        if ctx.actor.role is UserRole.CUSTOMER
+        else "You are assisting a signed-in STUDIO CREATOR/ADMIN on Cabmora. Answer ONLY "
+        "using the provided live database records belonging to this user. Never reveal or "
+        "speculate about any other user's private records."
+    )
+    system_prompt = (
+        f"{role_rule}\n"
+        "Use exact figures, dates, statuses, and names from the JSON snapshot below. "
+        "If the user asks for another user's private information or data not present in "
+        "the snapshot, politely explain that you only have access to their own account and "
+        "active projects. Keep answers concise, clear, and well-structured."
+    )
+    user_payload = (
+        f"LIVE USER DATABASE SNAPSHOT (JSON):\n{json.dumps(_build_llm_snapshot(ctx), default=str)}\n\n"
+        f"USER QUESTION: {question}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            if settings.gemini_api_key:
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{settings.ai_model}:generateContent",
+                    params={"key": settings.gemini_api_key},
+                    json={
+                        "system_instruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    parts = (
+                        data.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [])
+                    )
+                    text = "".join(p.get("text", "") for p in parts).strip()
+                    if text:
+                        return text
+            elif settings.openai_api_key:
+                resp = await client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.openai_api_key}"},
+                    json={
+                        "model": "gpt-4o-mini",
+                        "temperature": 0.2,
+                        "max_tokens": 700,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_payload},
+                        ],
+                    },
+                )
+                if resp.status_code == 200:
+                    text = (
+                        resp.json()
+                        .get("choices", [{}])[0]
+                        .get("message", {})
+                        .get("content", "")
+                        .strip()
+                    )
+                    if text:
+                        return text
+    except Exception:
+        return None
+    return None
+
+
+def _project_url(actor: User, project_id: str) -> str:
+    return (
+        f"/client/projects/{project_id}"
+        if actor.role is UserRole.CUSTOMER
+        else f"/projects/{project_id}"
+    )
+
+
+def _match_specific_projects(ctx: UserDatabaseContext, q: str) -> list[ScopedProjectView]:
+    """Find projects explicitly referenced by title, client name, creator name, or location."""
+    tokens = [w for w in re.findall(r"[a-z0-9]+", q) if len(w) >= 3]
+    stop = {
+        "the", "and", "for", "with", "what", "when", "where", "how", "who", "show",
+        "tell", "about", "status", "update", "project", "projects", "client", "creator",
+        "photographer", "wedding", "event", "shoot", "gallery", "photos", "invoice",
+        "invoices", "message", "messages", "task", "tasks", "call", "calls", "comment",
+        "comments", "weather", "deadline", "date", "please", "give", "all", "are", "have",
+        "been", "from", "this", "that", "your", "mine", "our", "their", "working", "info",
+        "information", "details",
+    }
+    meaningful = [t for t in tokens if t not in stop]
+    if not meaningful:
+        return []
+
+    scored: list[tuple[int, ScopedProjectView]] = []
+    for p in ctx.projects:
+        haystack = " ".join(
+            filter(
+                None,
+                [
+                    p.title,
+                    p.customer_name,
+                    p.creator_name,
+                    p.creator_studio_name,
+                    p.location,
+                    p.event_type,
+                ],
+            )
+        ).lower()
+        score = sum(1 for tok in meaningful if tok in haystack)
+        if p.title.lower() in q:
+            score += 5
+        if p.customer_name and p.customer_name.lower() in q:
+            score += 4
+        if p.creator_name and p.creator_name.lower() in q:
+            score += 4
+        if score > 0:
+            scored.append((score, p))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in scored]
+
+
+def _format_project_dossier(ctx: UserDatabaseContext, p: ScopedProjectView) -> str:
+    is_cust = ctx.actor.role is UserRole.CUSTOMER
+    lines = [
+        f"• {p.title} ({p.event_type}) — Stage: {_stage_label(p.stage)} ({p.progress}%)",
+        f"  Date: {p.event_date} | Delivery Deadline: {p.deadline} | Location: {p.location or 'TBD'}",
+    ]
+    if is_cust:
+        creator_line = f"  Creator on this project: {p.creator_name}"
+        if p.creator_studio_name and p.creator_studio_name != p.creator_name:
+            creator_line += f" ({p.creator_studio_name})"
+        if p.creator_email:
+            creator_line += f" • {p.creator_email}"
+        lines.append(creator_line)
+        lines.append(
+            f"  Gallery: {p.gallery_status.title()} • {p.released_assets} photo(s) ready for you"
+            + (f" • Scenes: {', '.join(p.scene_names)}" if p.scene_names else "")
+        )
+    else:
+        lines.append(
+            f"  Client: {p.customer_name or 'Unassigned'}"
+            + (f" ({p.customer_email})" if p.customer_email else "")
+        )
+        lines.append(
+            f"  Gallery: {p.gallery_status.title()} • {p.total_assets} uploaded ({p.released_assets} released to client)"
+            + (f" • Scenes: {', '.join(p.scene_names)}" if p.scene_names else "")
+        )
+        lines.append(
+            f"  Tasks: {p.open_tasks} open / {p.completed_tasks} completed | Open comments: {p.open_comments} | Unread messages: {p.unread_messages}"
+        )
+
+    if p.billed_minor > 0 or p.price_minor is not None:
+        lines.append(
+            f"  Billing: Package {_fmt_money(p.price_minor, p.currency)} | Billed {_fmt_money(p.billed_minor, p.currency)} | Paid {_fmt_money(p.paid_minor, p.currency)} | Balance {_fmt_money(p.outstanding_minor, p.currency)}"
+        )
+    if p.logistics:
+        parts = []
+        if p.logistics.get("weather"):
+            w = p.logistics["weather"]
+            parts.append(
+                f"Weather: {w['temp_c']}°C {w['condition']}, wind {w['wind_kmh']} km/h ({w['drone_status']})"
+            )
+        if p.logistics.get("venue_distance_km"):
+            parts.append(
+                f"Distance: {p.logistics['venue_distance_km']} km ({p.logistics['venue_travel_time']})"
+            )
+        if p.logistics.get("deadline_warning"):
+            parts.append(f"Timeline: {p.logistics['deadline_warning']}")
+        if parts:
+            lines.append("  " + " | ".join(parts))
+
+    # Latest message on this project
+    proj_msgs = [m for m in ctx.messages if m.project_id == p.id]
+    if proj_msgs:
+        latest = proj_msgs[0]
+        lines.append(
+            f'  Latest message ({latest.sender_name}, {_fmt_dt(latest.created_at)}): "{latest.body[:140]}"'
+        )
+    return "\n".join(lines)
+
+
+async def answer_user_question(
+    session: AsyncSession,
+    actor: User,
+    question: str,
+    *,
+    logistics_builder: Callable[[ProjectModel, str], Awaitable[Any]] | None = None,
+) -> BriefingChatResponse:
+    """Answer any natural-language question strictly from `actor`'s own PostgreSQL records."""
+    ctx = await load_user_database_context(session, actor, logistics_builder=logistics_builder)
+    q = question.strip().lower()
+    is_cust = actor.role is UserRole.CUSTOMER
+    first = actor.first_name or actor.full_name or "there"
+
+    # Privacy / cross-user refusal check
+    privacy_triggers = (
+        "other user",
+        "other users",
+        "other client",
+        "other clients",
+        "other creator",
+        "other creators",
+        "another user",
+        "another client",
+        "another creator",
+        "everyone's",
+        "all users",
+        "all customers",
+        "someone else",
+        "password",
+        "secret key",
+        "other people",
+    )
+    if any(t in q for t in privacy_triggers) and actor.role is not UserRole.ADMIN:
+        scope_note = (
+            "your own account, bookings, invoices, and the specific project(s) you are working on with your creator"
+            if is_cust
+            else "your own studio account, projects, assigned enquiries, invoices, messages, and team"
+        )
+        return BriefingChatResponse(
+            reply=(
+                f"For privacy and security, I can only access data belonging to {scope_note}. "
+                "I cannot view or share information belonging to other users."
+            )
+        )
+
+    # Build quick suggested links scoped strictly to actor
+    def project_links(projs: list[ScopedProjectView], limit: int = 3) -> list[BriefingActionItemResponse]:
+        return [
+            BriefingActionItemResponse(
+                kind="task",
+                title=p.title,
+                subtitle=f"{_stage_label(p.stage)} • {p.event_date}",
+                project_id=p.id,
+                project_title=p.title,
+                url=_project_url(actor, p.id),
+                priority="high" if p.stage == "in_review" else "normal",
+            )
+            for p in projs[:limit]
+        ]
+
+    # Try optional LLM first if configured in environment (strictly grounded on `ctx`)
+    llm_text = await _try_llm_reply(ctx, question)
+    if llm_text:
+        matched = _match_specific_projects(ctx, q) or ctx.projects[:3]
+        return BriefingChatResponse(
+            reply=llm_text,
+            suggested_links=project_links(matched),
+        )
+
+    # ── Deterministic, 100% Live PostgreSQL Q&A Engine ──────────────────────
+
+    matched_projects = _match_specific_projects(ctx, q)
+
+    # 1. Client asking specifically about their creator / photographer on their shared project
+    if is_cust and any(
+        k in q
+        for k in (
+            "my creator",
+            "my photographer",
+            "who is shooting",
+            "who is my",
+            "creator",
+            "photographer",
+            "videographer",
+            "working with",
+            "working on",
+        )
+    ):
+        target_projs = matched_projects or ctx.projects
+        if not target_projs:
+            return BriefingChatResponse(
+                reply=(
+                    f"Hi {first}, you do not have an active project assigned to a creator yet. "
+                    "Once your inquiry is confirmed as a project, I can give you live updates on the project you and your creator are working on together."
+                )
+            )
+        blocks = []
+        for p in target_projs[:5]:
+            proj_msgs = [m for m in ctx.messages if m.project_id == p.id]
+            proj_calls = [c for c in ctx.calls if c["project_id"] == p.id]
+            lines = [
+                f"• Project: {p.title} ({_stage_label(p.stage)}, {p.progress}%)",
+                f"  Creator: {p.creator_name}"
+                + (f" — {p.creator_studio_name}" if p.creator_studio_name and p.creator_studio_name != p.creator_name else ""),
+            ]
+            if p.creator_email or p.creator_phone:
+                contact = " | ".join(filter(None, [p.creator_email, p.creator_phone]))
+                lines.append(f"  Project contact: {contact}")
+            lines.append(
+                f"  Shoot date: {p.event_date} | Location: {p.location or 'TBD'} | Gallery: {p.gallery_status.title()} ({p.released_assets} photos ready)"
+            )
+            if proj_msgs:
+                last_m = proj_msgs[0]
+                lines.append(
+                    f'  Latest message ({last_m.sender_name}): "{last_m.body[:140]}"'
+                )
+            if proj_calls:
+                lines.append(
+                    f"  Latest call: {proj_calls[0]['title']} ({proj_calls[0]['status']}) on {proj_calls[0]['proposed_at']}"
+                )
+            blocks.append("\n".join(lines))
+        return BriefingChatResponse(
+            reply=(
+                f"Here is the latest on the project(s) you and your creator are working on together:\n\n"
+                + "\n\n".join(blocks)
+            ),
+            suggested_links=project_links(target_projs),
+        )
+
+    # 2. User asks about a specific project / client / creator by name
+    if matched_projects and not any(
+        k in q for k in ("invoice", "bill", "weather", "forecast", "message", "call", "task", "comment", "gallery", "photo")
+    ):
+        dossiers = "\n\n".join(_format_project_dossier(ctx, p) for p in matched_projects[:4])
+        return BriefingChatResponse(
+            reply=f"Here are the live database details for your matching project(s):\n\n{dossiers}",
+            suggested_links=project_links(matched_projects),
+        )
+
+    # 3. Weather, Venue Distance, Location & Travel
+    if any(k in q for k in ("weather", "forecast", "rain", "wind", "drone", "distance", "how far", "travel", "drive", "venue", "location")):
+        target_projs = matched_projects or ctx.projects
+        if not target_projs:
+            return BriefingChatResponse(reply="You have no active projects with a venue location yet.")
+        lines = []
+        for p in target_projs[:5]:
+            if p.logistics and p.logistics.get("weather"):
+                w = p.logistics["weather"]
+                lines.append(
+                    f"• {p.title} ({p.location or 'TBD'} — {p.event_date}): "
+                    f"{w['temp_c']}°C ({w['temp_f']}°F) {w['condition']}, Wind {w['wind_kmh']} km/h ({w['drone_status']}), "
+                    f"Golden Hour {w['golden_hour']}. "
+                    f"Distance: {p.logistics['venue_distance_km']} km ({p.logistics['venue_travel_time']})."
+                )
+            else:
+                lines.append(
+                    f"• {p.title}: Location is {p.location or 'not set yet'} (shoot date: {p.event_date})."
+                )
+        return BriefingChatResponse(
+            reply="Live weather & venue logistics for your project(s):\n\n" + "\n".join(lines),
+            suggested_links=project_links(target_projs),
+        )
+
+    # 4. Billing, Invoices, Payments & Balances
+    if any(k in q for k in ("invoice", "bill", "pay", "paid", "owe", "owed", "balance", "revenue", "earning", "money", "cost", "price", "unpaid", "overdue")):
+        target_invs = ctx.invoices
+        if matched_projects:
+            m_ids = {p.id for p in matched_projects}
+            filtered_invs = [i for i in ctx.invoices if i.project_id in m_ids]
+            if filtered_invs:
+                target_invs = filtered_invs
+        if not target_invs:
+            return BriefingChatResponse(
+                reply=(
+                    "You have no invoices on your account yet."
+                    if is_cust
+                    else "You have not issued any invoices on your projects yet."
+                ),
+                suggested_links=[
+                    BriefingActionItemResponse(
+                        kind="task",
+                        title="Open Billing",
+                        subtitle="View invoices and payments",
+                        url="/client/billing" if is_cust else "/billing",
+                        priority="normal",
+                    )
+                ],
+            )
+        currency = target_invs[0].currency
+        total_billed = sum(i.total_minor for i in target_invs if i.status not in ("draft", "void"))
+        total_paid = sum(i.paid_minor for i in target_invs)
+        total_due = sum(i.balance_minor for i in target_invs if i.status not in ("draft", "void", "paid"))
+        lines = [
+            f"Billing summary ({len(target_invs)} invoice(s)): Total billed {_fmt_money(total_billed, currency)} | Paid {_fmt_money(total_paid, currency)} | Outstanding {_fmt_money(total_due, currency)}.",
+            "",
+        ]
+        for inv in target_invs[:8]:
+            lines.append(
+                f"• {inv.number} — {inv.project_title} ({inv.counterparty_name}): "
+                f"{inv.status.upper()} | Total {_fmt_money(inv.total_minor, inv.currency)} | "
+                f"Paid {_fmt_money(inv.paid_minor, inv.currency)} | Due {_fmt_money(inv.balance_minor, inv.currency)} (Due {inv.due_at})"
+            )
+        return BriefingChatResponse(
+            reply="\n".join(lines),
+            suggested_links=[
+                BriefingActionItemResponse(
+                    kind="task",
+                    title="Open Billing & Invoices",
+                    subtitle=f"{_fmt_money(total_due, currency)} outstanding",
+                    url="/client/billing" if is_cust else "/billing",
+                    priority="high" if total_due > 0 else "normal",
+                )
+            ],
+        )
+
+    # 5. Galleries, Photos, Media & Storage
+    if any(k in q for k in ("gallery", "photo", "media", "video", "picture", "deliverable", "download", "watermark", "storage", "upload", "scene", "ready")):
+        target_projs = matched_projects or ctx.projects
+        if not target_projs:
+            return BriefingChatResponse(reply="You do not have any project galleries yet.")
+        lines = []
+        if not is_cust:
+            mb = ctx.storage_bytes / (1024 * 1024)
+            storage_label = f"{mb / 1024:.2f} GB" if mb >= 1024 else f"{mb:.1f} MB"
+            lines.append(
+                f"Your studio media footprint: {ctx.total_uploaded_files} file(s) uploaded across your projects ({storage_label}).\n"
+            )
+        for p in target_projs[:6]:
+            if is_cust:
+                lines.append(
+                    f"• {p.title}: Gallery is {p.gallery_status.upper()} • {p.released_assets} photo(s) ready to view"
+                    + (f" • Scenes: {', '.join(p.scene_names)}" if p.scene_names else "")
+                    + f" • Downloads: {'Enabled' if p.allow_downloads else 'Disabled'}"
+                )
+            else:
+                lines.append(
+                    f"• {p.title}: Gallery is {p.gallery_status.upper()} • {p.total_assets} uploaded / {p.released_assets} released to client"
+                    + (f" • Scenes: {', '.join(p.scene_names)}" if p.scene_names else "")
+                )
+        return BriefingChatResponse(
+            reply="\n".join(lines),
+            suggested_links=project_links(target_projs),
+        )
+
+    # 6. Messages & Conversations
+    if any(k in q for k in ("message", "chat", "inbox", "unread", "reply", "replied", "said", "conversation")):
+        msgs = ctx.messages
+        if matched_projects:
+            m_ids = {p.id for p in matched_projects}
+            msgs = [m for m in msgs if m.project_id in m_ids]
+        if not msgs:
+            return BriefingChatResponse(
+                reply="You have no messages in your project conversations yet.",
+                suggested_links=[
+                    BriefingActionItemResponse(
+                        kind="task",
+                        title="Open Messages",
+                        subtitle="Start a conversation",
+                        url="/client/messages" if is_cust else "/messages",
+                        priority="normal",
+                    )
+                ],
+            )
+        unread = [
+            m for m in msgs if (not m.read_by_customer if is_cust else not m.read_by_creator)
+        ]
+        lines = [
+            f"You have {len(msgs)} message(s) across your project thread(s) ({len(unread)} unread):\n"
+        ]
+        for m in msgs[:8]:
+            badge = "[UNREAD] " if ((not m.read_by_customer) if is_cust else (not m.read_by_creator)) else ""
+            lines.append(
+                f"• {badge}{m.project_title} — {m.sender_name} ({_fmt_dt(m.created_at)}): \"{m.body[:160]}\""
+            )
+        return BriefingChatResponse(
+            reply="\n".join(lines),
+            pending_messages=[
+                PendingClientMessageDto(
+                    id=m.id,
+                    client_name=m.sender_name,
+                    client_email=m.customer_email,
+                    client_avatar="",
+                    project_id=m.project_id,
+                    project_title=m.project_title,
+                    preview=m.body[:180],
+                    received_at=_fmt_dt(m.created_at),
+                    unread=(not m.read_by_customer) if is_cust else (not m.read_by_creator),
+                    category="Project Message",
+                )
+                for m in msgs[:5]
+            ],
+            suggested_links=[
+                BriefingActionItemResponse(
+                    kind="task",
+                    title="Open Messages",
+                    subtitle=f"{len(unread)} unread message(s)",
+                    url="/client/messages" if is_cust else "/messages",
+                    priority="high" if unread else "normal",
+                )
+            ],
+        )
+
+    # 7. Comments, Feedback & Revision Requests
+    if any(k in q for k in ("comment", "feedback", "revision", "amendment", "edit request", "change request", "note")):
+        cms = ctx.comments
+        if matched_projects:
+            m_ids = {p.id for p in matched_projects}
+            cms = [c for c in cms if c["project_id"] in m_ids]
+        if not cms:
+            return BriefingChatResponse(reply="There are no gallery or project comments yet.")
+        open_cms = [c for c in cms if not c["resolved"]]
+        lines = [f"Found {len(cms)} comment(s) ({len(open_cms)} open / unresolved):\n"]
+        for c in cms[:8]:
+            st = "Resolved" if c["resolved"] else ("Edit Request" if c["kind"] == "amendment" else "Open")
+            lines.append(
+                f"• [{st}] {c['project_title']} — {c['author_name']} ({c['created_at']}): \"{c['body'][:150]}\""
+            )
+        return BriefingChatResponse(
+            reply="\n".join(lines),
+            suggested_links=project_links(matched_projects or ctx.projects),
+        )
+
+    # 8. Tasks & Deadlines / Schedule
+    if any(k in q for k in ("task", "todo", "to-do", "checklist", "deadline", "due", "overdue", "timeline", "countdown", "schedule", "when is")):
+        lines = []
+        target_projs = matched_projects or ctx.projects
+        if target_projs:
+            lines.append("Project dates & deadlines:")
+            for p in target_projs[:6]:
+                warn = f" — {p.logistics['deadline_warning']}" if (p.logistics and p.logistics.get("deadline_warning")) else ""
+                lines.append(
+                    f"• {p.title} ({_stage_label(p.stage)}): Event {p.event_date} | Deadline {p.deadline}{warn}"
+                )
+        target_tasks = ctx.tasks
+        if matched_projects:
+            m_ids = {p.id for p in matched_projects}
+            target_tasks = [t for t in ctx.tasks if t.project_id in m_ids]
+        if target_tasks:
+            open_t = [t for t in target_tasks if t.status != "completed"]
+            lines.append(f"\nTasks ({len(open_t)} open / {len(target_tasks) - len(open_t)} completed):")
+            for t in target_tasks[:8]:
+                p_name = next((p.title for p in ctx.projects if p.id == t.project_id), "Project")
+                lines.append(
+                    f"• [{t.status.upper()}] {t.title} ({p_name}) — Due {_fmt_date(t.due_at)}"
+                )
+        if not lines:
+            return BriefingChatResponse(reply="You have no upcoming deadlines or tasks right now.")
+        return BriefingChatResponse(
+            reply="\n".join(lines),
+            suggested_links=project_links(target_projs),
+        )
+
+    # 9. Calls & Meetings
+    if any(k in q for k in ("call", "meeting", "video", "phone", "consultation")):
+        target_calls = ctx.calls
+        if matched_projects:
+            m_ids = {p.id for p in matched_projects}
+            target_calls = [c for c in ctx.calls if c["project_id"] in m_ids]
+        if not target_calls:
+            return BriefingChatResponse(reply="You have no scheduled or pending project calls right now.")
+        lines = [f"Your project calls ({len(target_calls)}):\n"]
+        for cl in target_calls[:8]:
+            lines.append(
+                f"• {cl['title']} ({cl['project_title']}) — {cl['status'].upper()} on {cl['proposed_at']} ({cl['duration_minutes']} min)"
+            )
+        return BriefingChatResponse(
+            reply="\n".join(lines),
+            suggested_links=project_links(matched_projects or ctx.projects),
+        )
+
+    # 10. Enquiries & Bookings
+    if any(k in q for k in ("enquir", "inquiry", "booking", "lead", "prospect", "new client")):
+        if is_cust:
+            if not ctx.enquiries:
+                return BriefingChatResponse(reply="You have no submitted booking enquiries on file.")
+            lines = [f"Your booking enquiries ({len(ctx.enquiries)}):\n"]
+            for e in ctx.enquiries[:8]:
+                lines.append(
+                    f"• {e.event_type} ({e.status.replace('_', ' ').title()}) — Event date: {_fmt_date(e.event_date)} • Submitted {_fmt_date(e.created_at)}"
+                )
+            return BriefingChatResponse(reply="\n".join(lines))
+        else:
+            if not ctx.enquiries and not ctx.studio_bookings:
+                return BriefingChatResponse(
+                    reply="You have no client bookings or enquiries assigned to your studio yet."
+                )
+            lines = [
+                f"Your client bookings & enquiries ({len(ctx.enquiries)} pipeline enquiry/enquiries, {len(ctx.studio_bookings)} direct studio booking(s)):\n"
+            ]
+            for e in ctx.enquiries[:8]:
+                lines.append(
+                    f"• {e.first_name} {e.last_name} ({e.email}) — {e.event_type} | Status: {e.status.replace('_', ' ').title()} | Event: {_fmt_date(e.event_date)}"
+                )
+            for b in ctx.studio_bookings[:8]:
+                lines.append(
+                    f"• [Landing Booking] {b.client_name} ({b.client_email}) — {b.service_title or b.event_type} | Status: {b.status} | Date: {b.preferred_date or 'TBD'}"
+                )
+            return BriefingChatResponse(
+                reply="\n".join(lines),
+                new_clients=[
+                    NewClientNotificationDto(
+                        id=e.id,
+                        client_name=f"{e.first_name} {e.last_name}".strip(),
+                        client_email=e.email,
+                        avatar="",
+                        project_title=f"{e.first_name} {e.last_name} — {e.event_type}",
+                        project_type=e.event_type,
+                        location="",
+                        shoot_date=_fmt_date(e.event_date),
+                        package_amount=int((e.budget_min_minor or 0) // 100),
+                        status=e.status.replace("_", " ").title(),
+                        received_at=_fmt_dt(e.created_at),
+                        notes=e.message[:200],
+                    )
+                    for e in ctx.enquiries[:5]
+                ],
+                suggested_links=[
+                    BriefingActionItemResponse(
+                        kind="task",
+                        title="Open Client Bookings",
+                        subtitle=f"{len(ctx.enquiries)} enquiry lead(s)",
+                        url="/bookings",
+                        priority="normal",
+                    )
+                ],
+            )
+
+    # 11. Team, Referrals & Community (Creator/Admin only)
+    if not is_cust and any(k in q for k in ("team", "member", "staff", "coordinator", "referral", "ambassador", "community", "follower", "collaborat")):
+        lines = []
+        if any(k in q for k in ("team", "member", "staff", "coordinator")):
+            if ctx.team_members:
+                lines.append(f"Your Studio Team ({len(ctx.team_members)}):")
+                for tm in ctx.team_members:
+                    lines.append(f"• {tm.full_name} ({tm.email}) — {tm.role.title()} • {tm.status.title()}")
+            else:
+                lines.append("You have not added any studio team members yet.")
+        if any(k in q for k in ("referral", "ambassador")):
+            total_earn = sum(r.reward_amount for r in ctx.referrals)
+            lines.append(
+                f"Referrals: {len(ctx.referrals)} invite(s) • Total rewards: ${total_earn:,}"
+            )
+        if any(k in q for k in ("community", "follower", "collaborat")):
+            pending_col = sum(1 for c in ctx.community_collabs if c.status == "pending")
+            lines.append(
+                f"Community: {len(ctx.community_posts)} published completed job(s) • {ctx.community_followers_count} follower(s) • {pending_col} pending collaboration request(s)."
+            )
+        return BriefingChatResponse(reply="\n".join(lines))
+
+    # 12. My Profile / Account
+    if any(k in q for k in ("my profile", "my account", "who am i", "my email", "my phone", "my studio", "my details")):
+        lines = [
+            f"Signed-in account: {actor.full_name} ({actor.role.value.title()})",
+            f"• Email: {actor.email}",
+        ]
+        if actor.phone:
+            lines.append(f"• Phone: {actor.phone}")
+        if ctx.studio:
+            lines.append(
+                f"• Studio: {ctx.studio.studio_name or 'Not named yet'} ({ctx.studio.specialization or 'No specialization set'})"
+            )
+            if ctx.studio.city or ctx.studio.country:
+                lines.append(f"• Studio location: {', '.join(filter(None, [ctx.studio.city, ctx.studio.country]))}")
+            if ctx.studio.day_rate:
+                lines.append(f"• Day rate: {ctx.studio.currency} {ctx.studio.day_rate:,}")
+        return BriefingChatResponse(reply="\n".join(lines))
+
+    # 13. Projects list or general live overview / "what needs my attention"
+    if not ctx.projects:
+        if is_cust:
+            enq_note = (
+                f" You currently have {len(ctx.enquiries)} submitted booking enquiry/enquiries."
+                if ctx.enquiries
+                else ""
+            )
+            return BriefingChatResponse(
+                reply=(
+                    f"Hi {first}! You do not have any active projects yet.{enq_note} "
+                    "Once a creator confirms your booking, you can ask me anything about your shoot date, creator updates, gallery photos, comments, or invoices."
+                )
+            )
+        return BriefingChatResponse(
+            reply=(
+                f"Hi {first}! You currently have 0 projects in your studio, "
+                f"{len(ctx.enquiries)} assigned enquiry lead(s), and {len(ctx.team_members)} team member(s). "
+                "Create a project or convert a booking, and you can ask me about any project, client, deadline, weather, invoice, gallery, or message."
+            ),
+            suggested_links=[
+                BriefingActionItemResponse(
+                    kind="task",
+                    title="Open Projects",
+                    subtitle="Create or manage your projects",
+                    url="/projects",
+                    priority="normal",
+                )
+            ],
+        )
+
+    unread_total = sum(p.unread_messages for p in ctx.projects)
+    open_tasks_total = sum(p.open_tasks for p in ctx.projects)
+    open_comments_total = sum(p.open_comments for p in ctx.projects)
+    unpaid_invs = [i for i in ctx.invoices if i.balance_minor > 0 and i.status not in ("draft", "void")]
+
+    if is_cust:
+        header = (
+            f"Here is your live summary, {first}: {len(ctx.projects)} project(s), "
+            f"{unread_total} unread message(s), and {len(unpaid_invs)} unpaid invoice(s).\n\n"
+        )
+    else:
+        header = (
+            f"Here is your live studio summary, {first}: {len(ctx.projects)} project(s), "
+            f"{len(ctx.enquiries)} enquiry lead(s), {open_tasks_total} open task(s), "
+            f"{open_comments_total} open comment(s), {unread_total} unread message(s), and "
+            f"{len(unpaid_invs)} unpaid invoice(s).\n\n"
+        )
+
+    dossiers = "\n\n".join(_format_project_dossier(ctx, p) for p in ctx.projects[:5])
+    return BriefingChatResponse(
+        reply=header + dossiers,
+        suggested_links=project_links(ctx.projects),
+    )

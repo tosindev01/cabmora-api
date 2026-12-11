@@ -3,7 +3,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 import httpx
@@ -43,7 +43,11 @@ from app.infrastructure.models.collaboration import (
     StudioTeamMemberModel,
 )
 from app.infrastructure.models.enquiry import EnquiryModel
-from app.infrastructure.models.project import ProjectModel
+from app.application.services.ai_assistant import (
+    answer_user_question,
+    load_user_database_context,
+)
+from app.infrastructure.models.project import ProjectMemberModel, ProjectModel
 from app.infrastructure.models.user import UserModel
 from app.api.schemas.collaboration import (
     AiGeneratedInvoiceDto,
@@ -362,12 +366,49 @@ async def _build_project_logistics(
     )
 
 
-async def _load_live_new_clients(session: AsyncSession) -> list[NewClientNotificationDto]:
-    rows = list(
+async def _scoped_project_ids_for_actor(
+    session: AsyncSession, actor: Any
+) -> list[str] | None:
+    """Return list of project IDs visible to `actor`, or None for ADMIN (all)."""
+    uid = str(actor.id)
+    if actor.role is UserRole.ADMIN:
+        return None
+    if actor.role is UserRole.CUSTOMER:
+        return list(
+            await session.scalars(
+                select(ProjectModel.id).where(ProjectModel.customer_id == uid)
+            )
+        )
+    member_ids = list(
         await session.scalars(
-            select(EnquiryModel).order_by(desc(EnquiryModel.created_at)).limit(5)
+            select(ProjectMemberModel.project_id).where(ProjectMemberModel.user_id == uid)
         )
     )
+    if actor.role is UserRole.COORDINATOR:
+        return member_ids
+    conds = [ProjectModel.creator_id == uid]
+    if member_ids:
+        conds.append(ProjectModel.id.in_(member_ids))
+    return list(await session.scalars(select(ProjectModel.id).where(or_(*conds))))
+
+
+async def _load_live_new_clients(
+    session: AsyncSession, actor: Any | None = None, project_ids: list[str] | None = None
+) -> list[NewClientNotificationDto]:
+    stmt = select(EnquiryModel).order_by(desc(EnquiryModel.created_at)).limit(5)
+    if actor is not None and actor.role is UserRole.CREATOR:
+        conds = [EnquiryModel.assigned_to == str(actor.id)]
+        if project_ids:
+            conds.append(EnquiryModel.converted_project_id.in_(project_ids))
+        stmt = (
+            select(EnquiryModel)
+            .where(or_(*conds))
+            .order_by(desc(EnquiryModel.created_at))
+            .limit(5)
+        )
+    elif actor is not None and actor.role is UserRole.CUSTOMER:
+        return []
+    rows = list(await session.scalars(stmt))
     items: list[NewClientNotificationDto] = []
     for row in rows:
         full_name = f"{row.first_name} {row.last_name}".strip() or row.email
@@ -390,15 +431,29 @@ async def _load_live_new_clients(session: AsyncSession) -> list[NewClientNotific
     return items
 
 
-async def _load_live_pending_messages(session: AsyncSession) -> list[PendingClientMessageDto]:
-    rows = list(
-        await session.scalars(
+async def _load_live_pending_messages(
+    session: AsyncSession, actor: Any | None = None, project_ids: list[str] | None = None
+) -> list[PendingClientMessageDto]:
+    if actor is not None and actor.role is not UserRole.ADMIN:
+        if not project_ids:
+            return []
+        stmt = (
+            select(DirectMessageModel)
+            .where(
+                DirectMessageModel.sender_role == "customer",
+                DirectMessageModel.project_id.in_(project_ids),
+            )
+            .order_by(desc(DirectMessageModel.created_at))
+            .limit(10)
+        )
+    else:
+        stmt = (
             select(DirectMessageModel)
             .where(DirectMessageModel.sender_role == "customer")
             .order_by(desc(DirectMessageModel.created_at))
             .limit(10)
         )
-    )
+    rows = list(await session.scalars(stmt))
     return [
         PendingClientMessageDto(
             id=row.id,
@@ -693,20 +748,39 @@ async def get_my_briefing(
     use_case: Annotated[GetCreatorBriefing, Depends(get_creator_briefing)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CreatorBriefingResponse:
+    if actor.role is UserRole.CUSTOMER:
+        raise HTTPException(status_code=403, detail="Creator briefing is only available to studio accounts.")
     b = await use_case.execute(actor)
-    new_clients = await _load_live_new_clients(session)
-    pending_messages = await _load_live_pending_messages(session)
+    scoped_ids = await _scoped_project_ids_for_actor(session, actor)
+    new_clients = await _load_live_new_clients(session, actor=actor, project_ids=scoped_ids)
+    pending_messages = await _load_live_pending_messages(session, actor=actor, project_ids=scoped_ids)
     referrals = await _load_live_referrals(session, str(actor.id), actor.first_name)
 
-    # Next upcoming real project for live weather & deadline context
-    active_projs = list(
-        await session.scalars(
-            select(ProjectModel)
-            .where(ProjectModel.stage.notin_(["delivered", "closed"]))
-            .order_by(ProjectModel.deadline.asc().nulls_last(), ProjectModel.event_date.asc().nulls_last(), desc(ProjectModel.created_at))
-            .limit(1)
+    # Next upcoming real project strictly scoped to this user
+    if scoped_ids is None:
+        active_projs = list(
+            await session.scalars(
+                select(ProjectModel)
+                .where(ProjectModel.stage.notin_(["delivered", "closed"]))
+                .order_by(ProjectModel.deadline.asc().nulls_last(), ProjectModel.event_date.asc().nulls_last(), desc(ProjectModel.created_at))
+                .limit(1)
+            )
         )
-    )
+    elif scoped_ids:
+        active_projs = list(
+            await session.scalars(
+                select(ProjectModel)
+                .where(
+                    ProjectModel.id.in_(scoped_ids),
+                    ProjectModel.stage.notin_(["delivered", "closed"]),
+                )
+                .order_by(ProjectModel.deadline.asc().nulls_last(), ProjectModel.event_date.asc().nulls_last(), desc(ProjectModel.created_at))
+                .limit(1)
+            )
+        )
+    else:
+        active_projs = []
+
     next_weather: NextProjectWeatherDto | None = None
     next_summary_tail = ""
     if active_projs:
@@ -737,15 +811,18 @@ async def get_my_briefing(
         for i in b.action_items
     ]
 
+    scoped_project_count = (
+        len(scoped_ids) if scoped_ids is not None else b.projects_in_progress
+    )
     unread_msgs = len([m for m in pending_messages if m.unread])
     return CreatorBriefingResponse(
         headline=b.headline,
         summary_text=(
-            f"{b.projects_in_progress} active project(s), {len(new_clients)} enquiry lead(s), "
+            f"{scoped_project_count} active project(s), {len(new_clients)} enquiry lead(s), "
             f"{b.pending_calls_count} pending call request(s), and {unread_msgs} unread client message(s)."
             f"{next_summary_tail}"
         ),
-        projects_in_progress=b.projects_in_progress,
+        projects_in_progress=scoped_project_count,
         pending_tasks_count=b.pending_tasks_count,
         revision_requests_count=b.revision_requests_count,
         unread_comments_count=b.unread_comments_count,
@@ -763,21 +840,21 @@ async def get_my_briefing(
 async def chat_my_briefing(
     body: BriefingChatRequest,
     actor: CurrentActiveUserDep,
-    use_case: Annotated[GetCreatorBriefing, Depends(get_creator_briefing)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> BriefingChatResponse:
-    b = await use_case.execute(actor)
     q = body.message.strip().lower()
-    clients = await _load_live_new_clients(session)
-    pending = await _load_live_pending_messages(session)
-
-    if any(k in q for k in ("invoice", "bill", "retainer", "quote")):
+    # Explicit invoice drafting shortcut for creators/admins
+    if actor.role is not UserRole.CUSTOMER and any(
+        phrase in q for phrase in ("generate invoice", "create invoice", "draft invoice", "make invoice")
+    ):
+        scoped_ids = await _scoped_project_ids_for_actor(session, actor)
+        clients = await _load_live_new_clients(session, actor=actor, project_ids=scoped_ids)
         lead = clients[0] if clients else None
         client_name = lead.client_name if lead else "Studio Client"
         client_email = lead.client_email if lead else actor.email
         project_title = lead.project_title if lead else "Studio Production"
         amount = lead.package_amount if (lead and lead.package_amount > 0) else 2500
-        m = re.search(r"\$?(\d{3,6})", body.message)
+        m = re.search(r"[£$€]?(\d{3,6})", body.message)
         if m:
             amount = int(m.group(1))
         inv = _generate_ai_invoice(
@@ -791,50 +868,15 @@ async def chat_my_briefing(
             )
         )
         return BriefingChatResponse(
-            reply=f"I generated creator invoice {inv.id} for {inv.client} ({inv.project}) totaling ${inv.amount:,}.",
+            reply=f"I drafted creator invoice {inv.id} for {inv.client} ({inv.project}) totaling £{inv.amount:,}.",
             generated_invoice=inv,
         )
 
-    if any(k in q for k in ("new client", "booking", "onboard", "enquir")):
-        return BriefingChatResponse(
-            reply=(
-                f"You currently have {len(clients)} live client enquiry lead(s) in your pipeline."
-                if clients
-                else "You have no client enquiries yet. New enquiries submitted on your landing page will appear here immediately."
-            ),
-            new_clients=clients,
-        )
-
-    if any(k in q for k in ("call", "meeting", "video", "schedule", "message", "unread")):
-        return BriefingChatResponse(
-            reply=(
-                f"You have {len(pending)} recent client message(s) and {b.pending_calls_count} pending call request(s)."
-                if pending or b.pending_calls_count
-                else "You are all caught up — no unread messages or pending call requests."
-            ),
-            pending_messages=pending,
-        )
-
-    return BriefingChatResponse(
-        reply=(
-            f"Live studio summary: {b.projects_in_progress} active project(s), "
-            f"{len(clients)} enquiry lead(s), {len(pending)} client message(s), and "
-            f"{b.pending_tasks_count} open task(s)."
-        ),
-        new_clients=clients[:2],
-        pending_messages=pending[:3],
-        suggested_links=[
-            BriefingActionItemResponse(
-                kind=i.kind,
-                title=i.title,
-                subtitle=i.subtitle,
-                project_id=i.project_id,
-                project_title=i.project_title,
-                url=i.url,
-                priority=i.priority,
-            )
-            for i in b.action_items[:3]
-        ],
+    return await answer_user_question(
+        session,
+        actor,
+        body.message,
+        logistics_builder=_build_project_logistics,
     )
 
 
@@ -978,56 +1020,56 @@ async def get_my_client_briefing(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ClientBriefingResponse:
     first = actor.first_name or "Valued Client"
-    my_projects = list(
-        await session.scalars(
-            select(ProjectModel)
-            .where(ProjectModel.customer_id == str(actor.id))
-            .order_by(ProjectModel.deadline.asc().nulls_last(), ProjectModel.event_date.asc().nulls_last(), desc(ProjectModel.created_at))
-        )
+    ctx = await load_user_database_context(
+        session, actor, logistics_builder=_build_project_logistics
     )
-    next_proj = my_projects[0] if my_projects else None
-    logistics = (
-        await _build_project_logistics(next_proj, client_name=actor.full_name or first)
-        if next_proj
-        else None
+    next_proj = ctx.projects[0] if ctx.projects else None
+    pending_approvals = sum(1 for p in ctx.projects if p.stage == "in_review")
+    photos_ready = sum(p.released_assets for p in ctx.projects)
+    upcoming_calls = sum(
+        1 for c in ctx.calls if c["status"] in ("pending", "accepted")
     )
-    pending_approvals = sum(1 for p in my_projects if p.stage == "in_review")
     action_items = [
         BriefingActionItemResponse(
             kind="revision" if p.stage == "in_review" else "task",
             title=p.title,
-            subtitle=f"Stage: {p.stage.replace('_', ' ').title()}" + (f" • {p.location}" if p.location else ""),
+            subtitle=(
+                f"Stage: {p.stage.replace('_', ' ').title()}"
+                + (f" • Creator: {p.creator_name}" if p.creator_name else "")
+                + (f" • {p.location}" if p.location else "")
+            ),
             project_id=p.id,
             project_title=p.title,
             url=f"/client/projects/{p.id}",
             priority="high" if p.stage == "in_review" else "normal",
         )
-        for p in my_projects[:4]
+        for p in ctx.projects[:4]
     ]
+    next_log = next_proj.logistics if next_proj else None
     weather_bit = (
-        f" Forecast for {logistics.location}: {logistics.weather.temp_c}°C {logistics.weather.condition}."
-        if logistics and logistics.weather
+        f" Forecast for {next_log['location']}: {next_log['weather']['temp_c']}°C {next_log['weather']['condition']}."
+        if next_log and next_log.get("weather")
         else ""
     )
     return ClientBriefingResponse(
         headline=f"Welcome back, {first}.",
         summary_text=(
-            f"You have {len(my_projects)} active project(s)"
-            + (f" and {pending_approvals} waiting for your review." if pending_approvals else ".")
+            f"You have {len(ctx.projects)} active project(s), {photos_ready} photo(s) ready"
+            + (f", and {pending_approvals} waiting for your review." if pending_approvals else ".")
             + weather_bit
-            if my_projects
+            if ctx.projects
             else "No active projects yet. Send an inquiry to book your next session."
         ),
-        active_projects_count=len(my_projects),
-        photos_ready_count=0,
+        active_projects_count=len(ctx.projects),
+        photos_ready_count=photos_ready,
         pending_approvals_count=pending_approvals,
-        upcoming_calls_count=0,
+        upcoming_calls_count=upcoming_calls,
         next_project_title=next_proj.title if next_proj else "No active project",
-        next_project_venue=logistics.location if logistics else "TBD",
-        venue_distance_km=logistics.venue_distance_km if logistics else 0.0,
-        venue_travel_time=logistics.venue_travel_time if logistics else "",
-        deadline_iso=(logistics.deadline_iso if logistics and logistics.deadline_iso else ""),
-        deadline_warning=(logistics.deadline_warning if logistics else ""),
+        next_project_venue=(next_log["location"] if next_log else (next_proj.location if next_proj else "TBD")),
+        venue_distance_km=float(next_log["venue_distance_km"]) if next_log else 0.0,
+        venue_travel_time=str(next_log["venue_travel_time"]) if next_log else "",
+        deadline_iso=str(next_log["deadline_iso"]) if (next_log and next_log.get("deadline_iso")) else "",
+        deadline_warning=str(next_log["deadline_warning"]) if next_log else "",
         action_items=action_items,
     )
 
@@ -1038,20 +1080,11 @@ async def chat_my_client_briefing(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> BriefingChatResponse:
-    my_projects = list(
-        await session.scalars(
-            select(ProjectModel)
-            .where(ProjectModel.customer_id == str(actor.id))
-            .order_by(desc(ProjectModel.created_at))
-        )
-    )
-    if not my_projects:
-        return BriefingChatResponse(
-            reply="You do not have any active projects yet. Submit an inquiry on our booking page and your project will appear here as soon as it is confirmed."
-        )
-    titles = ", ".join(p.title for p in my_projects[:3])
-    return BriefingChatResponse(
-        reply=f"You currently have {len(my_projects)} project(s): {titles}. Open any project in your portal to review galleries, leave notes, or message your studio directly."
+    return await answer_user_question(
+        session,
+        actor,
+        body.message,
+        logistics_builder=_build_project_logistics,
     )
 
 
@@ -1064,20 +1097,23 @@ async def list_message_threads(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[DirectMessageThreadDto]:
     is_customer = actor.role is UserRole.CUSTOMER
-    if is_customer:
-        projects = list(
-            await session.scalars(
-                select(ProjectModel)
-                .where(ProjectModel.customer_id == str(actor.id))
-                .order_by(desc(ProjectModel.created_at))
-            )
-        )
-    else:
+    scoped_ids = await _scoped_project_ids_for_actor(session, actor)
+    if scoped_ids is None:
         projects = list(
             await session.scalars(
                 select(ProjectModel).order_by(desc(ProjectModel.created_at)).limit(100)
             )
         )
+    elif scoped_ids:
+        projects = list(
+            await session.scalars(
+                select(ProjectModel)
+                .where(ProjectModel.id.in_(scoped_ids))
+                .order_by(desc(ProjectModel.created_at))
+            )
+        )
+    else:
+        projects = []
 
     project_ids = [p.id for p in projects]
     customer_ids = {p.customer_id for p in projects if p.customer_id}
@@ -1095,8 +1131,15 @@ async def list_message_threads(
                 DirectMessageModel.project_id.in_(project_ids) if project_ids else False,
             )
         )
-    else:
+    elif actor.role is UserRole.ADMIN:
         msg_stmt = select(DirectMessageModel)
+    else:
+        msg_stmt = select(DirectMessageModel).where(
+            or_(
+                DirectMessageModel.sender_id == str(actor.id),
+                DirectMessageModel.project_id.in_(project_ids) if project_ids else False,
+            )
+        )
     msg_rows = list(await session.scalars(msg_stmt.order_by(DirectMessageModel.created_at.asc())))
 
     msgs_by_project: dict[str, list[DirectMessageModel]] = {}
