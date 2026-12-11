@@ -97,5 +97,6 @@ class SharedGalleryResponse(BaseModel):
     hands_over_originals: bool
     allow_comments: bool = True
     allow_downloads: bool = False
+    disable_screenshots: bool = True
     design: dict = Field(default_factory=dict)
     comments: list[SharedCommentResponse] = Field(default_factory=list)

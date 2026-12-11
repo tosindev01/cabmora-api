@@ -168,8 +168,10 @@ async def view_shared_gallery(
     settings_row = await session.get(ProjectSettingsModel, gallery.project_id)
     design: dict = {}
     allow_comments = True
+    disable_screenshots = True
     if settings_row is not None:
         allow_comments = bool(settings_row.allow_commenting)
+        disable_screenshots = bool(settings_row.disable_screenshots)
         if settings_row.gallery_design_json:
             try:
                 parsed = json.loads(settings_row.gallery_design_json)
@@ -204,6 +206,7 @@ async def view_shared_gallery(
         hands_over_originals=gallery.hands_over_originals,
         allow_comments=allow_comments,
         allow_downloads=gallery.allow_downloads,
+        disable_screenshots=disable_screenshots,
         design=design,
         comments=comments,
     )
