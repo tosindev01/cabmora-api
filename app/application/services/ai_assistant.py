@@ -2146,3 +2146,231 @@ async def answer_user_question(
         reply=header + dossiers,
         suggested_links=project_links(ctx.projects),
     )
+
+
+async def generate_project_message_auto_reply(
+    session: AsyncSession,
+    *,
+    project: ProjectModel,
+    creator: UserModel | None,
+    customer_name: str,
+    incoming_message: str,
+    logistics_builder: Callable[[ProjectModel, str], Awaitable[Any]] | None = None,
+) -> str:
+    """Generate a live, strictly project-scoped Claude reply on behalf of the creator
+    when a client sends a direct message and AI Auto-Reply is enabled."""
+    studio = (
+        await session.get(CreatorStudioModel, creator.id)
+        if creator is not None
+        else None
+    )
+    studio_name = (
+        (studio.studio_name.strip() if studio and studio.studio_name else "")
+        or (f"{creator.first_name} {creator.last_name}".strip() if creator else "")
+        or "Cabmora Studio"
+    )
+    creator_first = (
+        (creator.first_name.strip() if creator and creator.first_name else "")
+        or studio_name
+    )
+    client_first = (customer_name or "there").strip().split()[0]
+
+    # Load ONLY this single project's assets, gallery status, invoices, calls & recent messages
+    asset_rows = list(
+        await session.scalars(
+            select(AssetModel).where(
+                AssetModel.project_id == project.id,
+                AssetModel.kind == "original",
+            )
+        )
+    )
+    released_count = sum(1 for a in asset_rows if a.released_at is not None)
+    total_assets = len(asset_rows)
+
+    settings_row = await session.get(ProjectSettingsModel, project.id)
+    gallery_status = "offline"
+    if settings_row and settings_row.gallery_design_json:
+        try:
+            gd = json.loads(settings_row.gallery_design_json)
+            if isinstance(gd, dict) and gd.get("status") in ("live", "offline"):
+                gallery_status = str(gd["status"])
+        except json.JSONDecodeError:
+            pass
+
+    inv_rows = list(
+        await session.scalars(
+            select(InvoiceModel)
+            .where(InvoiceModel.project_id == project.id, InvoiceModel.status == "issued")
+            .order_by(desc(InvoiceModel.created_at))
+        )
+    )
+    inv_summaries = []
+    for inv in inv_rows[:5]:
+        lis = list(
+            await session.scalars(
+                select(InvoiceLineItemModel).where(InvoiceLineItemModel.invoice_id == inv.id)
+            )
+        )
+        pays = list(
+            await session.scalars(
+                select(PaymentModel).where(
+                    PaymentModel.invoice_id == inv.id,
+                    PaymentModel.status == "confirmed",
+                )
+            )
+        )
+        total_m = sum(li.quantity * li.unit_amount_minor for li in lis)
+        paid_m = sum(p.amount_minor for p in pays)
+        inv_summaries.append(
+            {
+                "number": inv.number,
+                "total": _fmt_money(total_m, inv.currency),
+                "paid": _fmt_money(paid_m, inv.currency),
+                "balance_due": _fmt_money(max(0, total_m - paid_m), inv.currency),
+                "due_date": _fmt_date(inv.due_at),
+            }
+        )
+
+    call_rows = list(
+        await session.scalars(
+            select(ProjectCallModel)
+            .where(ProjectCallModel.project_id == project.id)
+            .order_by(desc(ProjectCallModel.proposed_at))
+            .limit(3)
+        )
+    )
+    recent_msgs = list(
+        await session.scalars(
+            select(DirectMessageModel)
+            .where(DirectMessageModel.project_id == project.id)
+            .order_by(desc(DirectMessageModel.created_at))
+            .limit(8)
+        )
+    )
+    recent_msgs.reverse()
+
+    logistics_info: dict[str, Any] | None = None
+    if logistics_builder is not None:
+        try:
+            log_obj = await logistics_builder(project, customer_name or "Client")
+            logistics_info = {
+                "location": log_obj.location,
+                "venue_distance_km": log_obj.venue_distance_km,
+                "venue_travel_time": log_obj.venue_travel_time,
+                "deadline_warning": log_obj.deadline_warning,
+                "weather": (
+                    {
+                        "temp_c": log_obj.weather.temp_c,
+                        "condition": log_obj.weather.condition,
+                        "wind_kmh": log_obj.weather.wind_kmh,
+                        "drone_status": log_obj.weather.drone_status,
+                        "golden_hour": log_obj.weather.golden_hour,
+                    }
+                    if log_obj.weather
+                    else None
+                ),
+            }
+        except Exception:
+            logistics_info = None
+
+    stage_label = _stage_label(project.stage)
+    progress = _stage_progress(project.stage)
+    project_snapshot = {
+        "studio_name": studio_name,
+        "creator_name": creator_first,
+        "client_name": customer_name,
+        "project_title": project.title,
+        "event_type": project.event_type,
+        "stage": stage_label,
+        "progress_percent": progress,
+        "location": project.location or "TBD",
+        "event_date": _fmt_date(project.event_date),
+        "delivery_deadline": _fmt_date(project.deadline),
+        "gallery_status": gallery_status,
+        "photos_ready_for_client": released_count,
+        "total_photos_uploaded": total_assets,
+        "allow_downloads": project.allow_downloads,
+        "watermark_policy": project.watermark_policy,
+        "invoices": inv_summaries,
+        "calls": [
+            {
+                "title": cl.title,
+                "status": cl.status,
+                "proposed_at": _fmt_dt(cl.proposed_at),
+            }
+            for cl in call_rows
+        ],
+        "logistics": logistics_info,
+        "recent_thread_messages": [
+            {
+                "from": m.sender_name,
+                "role": m.sender_role,
+                "body": m.body[:240],
+            }
+            for m in recent_msgs[:-1]
+        ],
+    }
+
+    settings = get_settings()
+    if settings.anthropic_api_key:
+        system_prompt = (
+            f"You are replying to a client direct message on behalf of {creator_first} at {studio_name} on Cabmora.\n"
+            "STRICT RULES:\n"
+            "1. Use ONLY the verified live project snapshot below. Never invent dates, prices, or promises not in the snapshot.\n"
+            "2. Never mention or reveal any other client, project, or studio internal details.\n"
+            "3. Only respond to questions related to this project (status, timeline, event date, venue weather/distance, "
+            "gallery readiness, downloads/watermarks, invoices/payments, calls, shoot prep, or photo/video requests). "
+            "If the message is unrelated to this project, politely acknowledge their message and let them know "
+            f"{creator_first} will follow up directly.\n"
+            "4. Keep the reply warm, natural, concise (2–4 sentences), and written as a helpful studio assistant replying "
+            f"on behalf of {creator_first}. Do not use markdown tables or heavy headings — write like a clean chat reply."
+        )
+        user_payload = (
+            f"LIVE PROJECT SNAPSHOT (JSON):\n{json.dumps(project_snapshot, default=str)}\n\n"
+            f"LATEST MESSAGE FROM CLIENT ({customer_name}):\n{incoming_message}"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                for model_id in (settings.claude_model, "claude-haiku-5-5", "claude-haiku-4-5"):
+                    resp = await client.post(
+                        "https://api.anthropic.com/v1/messages",
+                        headers={
+                            "x-api-key": settings.anthropic_api_key,
+                            "anthropic-version": "2023-06-01",
+                            "content-type": "application/json",
+                        },
+                        json={
+                            "model": model_id,
+                            "max_tokens": 1024,
+                            "system": system_prompt,
+                            "messages": [{"role": "user", "content": user_payload}],
+                        },
+                    )
+                    if resp.status_code == 200:
+                        blocks = resp.json().get("content", [])
+                        text = "".join(
+                            b.get("text", "") for b in blocks if b.get("type") == "text"
+                        ).strip()
+                        if text:
+                            return text
+                    if resp.status_code not in (404, 429, 529):
+                        break
+        except Exception:
+            pass
+
+    # Deterministic fallback grounded strictly on this project's live status
+    gallery_note = (
+        f"Your gallery is live with {released_count} photo(s) ready to view."
+        if released_count > 0
+        else "Photos are currently being prepared for your gallery."
+    )
+    deadline_note = (
+        f" Target delivery date is {_fmt_date(project.deadline)}."
+        if project.deadline
+        else ""
+    )
+    return (
+        f"Hi {client_first}, thanks for your message! On behalf of {creator_first} ({studio_name}), "
+        f"your {project.title} project is currently in the {stage_label} stage ({progress}% complete). "
+        f"{gallery_note}{deadline_note} {creator_first} has been notified and will follow up if you need anything else."
+    )

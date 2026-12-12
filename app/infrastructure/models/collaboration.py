@@ -301,3 +301,13 @@ class AiMessageModel(Base):
     body: Mapped[str] = mapped_column(Text)
     metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class MessageAutoReplySettingModel(Base):
+    """Per-creator toggle controlling whether Claude auto-replies to incoming client messages."""
+
+    __tablename__ = "message_auto_reply_settings"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

@@ -544,6 +544,15 @@ class DirectMessageSendRequest(BaseModel):
     attachment_url: str | None = Field(default=None, max_length=500)
 
 
+class MessageAutoReplySettingDto(BaseModel):
+    enabled: bool = False
+    updated_at: datetime | None = None
+
+
+class MessageAutoReplyUpdateRequest(BaseModel):
+    enabled: bool
+
+
 class ProjectLogisticsResponse(BaseModel):
     project_id: str
     project_title: str

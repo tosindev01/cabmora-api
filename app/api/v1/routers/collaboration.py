@@ -42,12 +42,14 @@ from app.infrastructure.models.collaboration import (
     CommunityPostModel,
     CreatorReferralModel,
     DirectMessageModel,
+    MessageAutoReplySettingModel,
     ProjectSettingsModel,
     StudioTeamMemberModel,
 )
 from app.infrastructure.models.enquiry import EnquiryModel
 from app.application.services.ai_assistant import (
     answer_user_question,
+    generate_project_message_auto_reply,
     load_user_database_context,
     share_invoice_with_client,
 )
@@ -86,6 +88,8 @@ from app.api.schemas.collaboration import (
     DirectMessageItemDto,
     DirectMessageSendRequest,
     DirectMessageThreadDto,
+    MessageAutoReplySettingDto,
+    MessageAutoReplyUpdateRequest,
     GalleryDesignDto,
     GalleryDesignUpdateRequest,
     NewClientNotificationDto,
@@ -1346,6 +1350,44 @@ async def chat_my_client_briefing(
 # ── Real-Time Direct Messaging Endpoints (Persisted in Postgres) ────────────
 
 
+@router.get("/messages/auto-reply", response_model=MessageAutoReplySettingDto)
+async def get_message_auto_reply_setting(
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> MessageAutoReplySettingDto:
+    row = await session.get(MessageAutoReplySettingModel, str(actor.id))
+    if row is None:
+        return MessageAutoReplySettingDto(enabled=False, updated_at=None)
+    return MessageAutoReplySettingDto(enabled=bool(row.enabled), updated_at=row.updated_at)
+
+
+@router.put("/messages/auto-reply", response_model=MessageAutoReplySettingDto)
+async def update_message_auto_reply_setting(
+    body: MessageAutoReplyUpdateRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> MessageAutoReplySettingDto:
+    if actor.role is UserRole.CUSTOMER:
+        raise HTTPException(
+            status_code=403,
+            detail="Only creators and studio admins can configure AI auto-reply.",
+        )
+    now = datetime.now(timezone.utc)
+    row = await session.get(MessageAutoReplySettingModel, str(actor.id))
+    if row is None:
+        row = MessageAutoReplySettingModel(
+            user_id=str(actor.id),
+            enabled=bool(body.enabled),
+            updated_at=now,
+        )
+        session.add(row)
+    else:
+        row.enabled = bool(body.enabled)
+        row.updated_at = now
+    await session.commit()
+    return MessageAutoReplySettingDto(enabled=bool(row.enabled), updated_at=row.updated_at)
+
+
 @router.get("/messages/threads", response_model=list[DirectMessageThreadDto])
 async def list_message_threads(
     actor: CurrentActiveUserDep,
@@ -1527,6 +1569,69 @@ async def send_direct_message(
     )
     session.add(msg)
     await session.commit()
+
+    # If a customer sent a real message (not a call log) and the project's creator
+    # enabled AI Auto-Reply, have Claude reply immediately on behalf of the creator
+    # using ONLY this project's live status and database context.
+    body_lower = body.body.strip().lower()
+    is_call_system_log = body_lower.startswith(("started a live ", "ended audio call", "ended video call"))
+    if sender_role == "customer" and proj is not None and not is_call_system_log:
+        owner_id = proj.creator_id
+        auto_row = (
+            await session.get(MessageAutoReplySettingModel, owner_id)
+            if owner_id
+            else None
+        )
+        if auto_row is None and not owner_id:
+            # Fallback for unassigned projects: check if any admin enabled auto-reply
+            auto_row = await session.scalar(
+                select(MessageAutoReplySettingModel).where(
+                    MessageAutoReplySettingModel.enabled.is_(True)
+                )
+            )
+            if auto_row is not None:
+                owner_id = auto_row.user_id
+
+        if auto_row is not None and auto_row.enabled and owner_id:
+            try:
+                creator_user = await session.get(UserModel, owner_id)
+                ai_reply_text = await generate_project_message_auto_reply(
+                    session,
+                    project=proj,
+                    creator=creator_user,
+                    customer_name=customer_name or actor.full_name,
+                    incoming_message=body.body.strip(),
+                    logistics_builder=_build_project_logistics,
+                )
+                creator_display = (
+                    f"{creator_user.first_name} {creator_user.last_name}".strip()
+                    if creator_user
+                    else "Cabmora Studio"
+                )
+                ai_msg = DirectMessageModel(
+                    id=f"dm-{uuid4().hex[:12]}",
+                    project_id=project_id,
+                    project_title=proj.title,
+                    customer_id=customer_id,
+                    customer_name=customer_name or actor.full_name,
+                    customer_email=customer_email or actor.email,
+                    sender_id=owner_id,
+                    sender_role="creator",
+                    sender_name=f"{creator_display} (AI Assistant)",
+                    body=ai_reply_text,
+                    attachment_url=None,
+                    # Keep creator's unread indicator on the customer's original message;
+                    # mark AI's own reply read by creator and unread by customer.
+                    read_by_creator=True,
+                    read_by_customer=False,
+                    created_at=datetime.now(timezone.utc) + timedelta(milliseconds=150),
+                )
+                session.add(ai_msg)
+                await session.commit()
+            except Exception:
+                # Never block or fail the customer's sent message if AI reply fails
+                await session.rollback()
+
     return DirectMessageItemDto(
         id=msg.id,
         project_id=msg.project_id,
