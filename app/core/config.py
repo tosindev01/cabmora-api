@@ -115,9 +115,11 @@ class Settings(BaseSettings):
     #: cannot be verified, and an unverified callback marks invoices paid.
     stripe_webhook_secret: str | None = None
 
-    #: Optional LLM keys for enhanced natural-language synthesis over the
-    #: strictly user-scoped database snapshot. When unset, the built-in
-    #: deterministic database Q&A engine answers directly from Postgres.
+    #: LLM keys for the strictly user-scoped, project-only Cabmora AI Assistant.
+    #: Claude (Anthropic) is the primary agent when ANTHROPIC_API_KEY is set;
+    #: Gemini/OpenAI or the deterministic Postgres engine act as fallbacks.
+    anthropic_api_key: str | None = None
+    claude_model: str = "claude-sonnet-5-5"
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
     ai_model: str = "gemini-2.0-flash"
