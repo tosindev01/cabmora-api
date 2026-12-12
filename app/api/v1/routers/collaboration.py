@@ -8,11 +8,12 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import desc, or_, select
+from sqlalchemy import delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     CurrentActiveUserDep,
+    IssueInvoiceDep,
     OptionalStorageDep,
     get_create_project_task,
     get_creator_briefing,
@@ -32,6 +33,8 @@ from app.core.config import get_settings
 from app.domain.entities.user import UserRole
 from app.infrastructure.database import get_session
 from app.infrastructure.models.collaboration import (
+    AiConversationModel,
+    AiMessageModel,
     CommunityAutoFollowModel,
     CommunityCollaborationModel,
     CommunityCommentModel,
@@ -46,13 +49,18 @@ from app.infrastructure.models.enquiry import EnquiryModel
 from app.application.services.ai_assistant import (
     answer_user_question,
     load_user_database_context,
+    share_invoice_with_client,
 )
 from app.infrastructure.models.project import ProjectMemberModel, ProjectModel
 from app.infrastructure.models.user import UserModel
 from app.api.schemas.collaboration import (
+    AiConversationCreateRequest,
+    AiConversationDetailDto,
+    AiConversationSummaryDto,
     AiGeneratedInvoiceDto,
     AiGenerateInvoiceRequest,
     AiInvoiceLineItemDto,
+    AiMessageDto,
     AiVisualAttachmentDto,
     BriefingActionItemResponse,
     BriefingChatRequest,
@@ -838,48 +846,298 @@ async def get_my_briefing(
     )
 
 
+def _deserialize_ai_message(row: AiMessageModel) -> AiMessageDto:
+    links: list[BriefingActionItemResponse] = []
+    gen_inv: AiGeneratedInvoiceDto | None = None
+    if row.metadata_json:
+        try:
+            meta = json.loads(row.metadata_json)
+            if isinstance(meta, dict):
+                raw_links = meta.get("suggested_links") or []
+                links = [BriefingActionItemResponse(**item) for item in raw_links if isinstance(item, dict)]
+                raw_inv = meta.get("generated_invoice")
+                if isinstance(raw_inv, dict):
+                    gen_inv = AiGeneratedInvoiceDto(**raw_inv)
+        except Exception:
+            pass
+    return AiMessageDto(
+        id=row.id,
+        conversation_id=row.conversation_id,
+        sender="ai" if row.sender == "ai" else "user",
+        body=row.body,
+        suggested_links=links,
+        generated_invoice=gen_inv,
+        created_at=row.created_at,
+    )
+
+
+def _auto_conversation_title(prompt: str) -> str:
+    clean = " ".join(prompt.strip().split())
+    if len(clean) <= 58:
+        return clean or "New conversation"
+    return clean[:55].rstrip() + "…"
+
+
+async def _run_persisted_ai_chat(
+    session: AsyncSession,
+    actor: CurrentActiveUserDep,
+    body: BriefingChatRequest,
+    issue_use_case: IssueInvoiceDep | None = None,
+) -> BriefingChatResponse:
+    uid = str(actor.id)
+    now = datetime.now(timezone.utc)
+
+    conv: AiConversationModel | None = None
+    if body.conversation_id:
+        candidate = await session.get(AiConversationModel, body.conversation_id)
+        if candidate is not None and candidate.user_id == uid:
+            conv = candidate
+
+    if conv is None:
+        conv = AiConversationModel(
+            id=str(uuid4()),
+            user_id=uid,
+            title=_auto_conversation_title(body.message),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(conv)
+        await session.flush()
+    elif conv.title in ("", "New conversation"):
+        conv.title = _auto_conversation_title(body.message)
+
+    # Load prior messages for multi-turn Claude context & pending draft invoice detection
+    prior_rows = list(
+        await session.scalars(
+            select(AiMessageModel)
+            .where(AiMessageModel.conversation_id == conv.id, AiMessageModel.user_id == uid)
+            .order_by(AiMessageModel.created_at.asc())
+            .limit(40)
+        )
+    )
+    history = [
+        {"role": "assistant" if r.sender == "ai" else "user", "content": r.body}
+        for r in prior_rows
+    ]
+    pending_draft_invoice_id: str | None = None
+    for r in reversed(prior_rows):
+        if r.sender == "ai" and r.metadata_json:
+            try:
+                meta = json.loads(r.metadata_json)
+                inv_meta = meta.get("generated_invoice") if isinstance(meta, dict) else None
+                if (
+                    isinstance(inv_meta, dict)
+                    and inv_meta.get("id")
+                    and inv_meta.get("invoice_status") == "draft"
+                ):
+                    pending_draft_invoice_id = str(inv_meta["id"])
+                    break
+            except Exception:
+                pass
+
+    user_msg = AiMessageModel(
+        id=str(uuid4()),
+        conversation_id=conv.id,
+        user_id=uid,
+        sender="user",
+        body=body.message.strip(),
+        metadata_json=None,
+        created_at=now,
+    )
+    session.add(user_msg)
+    await session.flush()
+
+    response = await answer_user_question(
+        session,
+        actor,
+        body.message,
+        logistics_builder=_build_project_logistics,
+        history=history,
+        pending_draft_invoice_id=pending_draft_invoice_id,
+        issue_use_case=issue_use_case,
+    )
+
+    reply_time = datetime.now(timezone.utc)
+    meta_payload: dict[str, Any] = {}
+    if response.suggested_links:
+        meta_payload["suggested_links"] = [item.model_dump(mode="json") for item in response.suggested_links]
+    if response.generated_invoice:
+        meta_payload["generated_invoice"] = response.generated_invoice.model_dump(mode="json")
+
+    ai_msg = AiMessageModel(
+        id=str(uuid4()),
+        conversation_id=conv.id,
+        user_id=uid,
+        sender="ai",
+        body=response.reply,
+        metadata_json=json.dumps(meta_payload) if meta_payload else None,
+        created_at=reply_time,
+    )
+    session.add(ai_msg)
+    conv.updated_at = reply_time
+    await session.commit()
+
+    response.conversation_id = conv.id
+    response.conversation_title = conv.title
+    return response
+
+
+@router.get("/ai/conversations", response_model=list[AiConversationSummaryDto])
+async def list_ai_conversations(
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[AiConversationSummaryDto]:
+    """List ONLY the signed-in user's persistent AI chat conversations."""
+    uid = str(actor.id)
+    convs = list(
+        await session.scalars(
+            select(AiConversationModel)
+            .where(AiConversationModel.user_id == uid)
+            .order_by(desc(AiConversationModel.updated_at))
+            .limit(60)
+        )
+    )
+    if not convs:
+        return []
+
+    conv_ids = [c.id for c in convs]
+    counts_rows = (
+        await session.execute(
+            select(AiMessageModel.conversation_id, func.count(AiMessageModel.id))
+            .where(AiMessageModel.conversation_id.in_(conv_ids), AiMessageModel.user_id == uid)
+            .group_by(AiMessageModel.conversation_id)
+        )
+    ).all()
+    counts_by_id = {cid: int(cnt) for cid, cnt in counts_rows}
+
+    all_msgs = list(
+        await session.scalars(
+            select(AiMessageModel)
+            .where(AiMessageModel.conversation_id.in_(conv_ids), AiMessageModel.user_id == uid)
+            .order_by(desc(AiMessageModel.created_at))
+        )
+    )
+    preview_by_id: dict[str, str] = {}
+    for m in all_msgs:
+        if m.conversation_id not in preview_by_id:
+            preview_by_id[m.conversation_id] = m.body.strip().replace("\n", " ")[:110]
+
+    return [
+        AiConversationSummaryDto(
+            id=c.id,
+            title=c.title,
+            preview=preview_by_id.get(c.id, ""),
+            message_count=counts_by_id.get(c.id, 0),
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        )
+        for c in convs
+    ]
+
+
+@router.post("/ai/conversations", response_model=AiConversationSummaryDto, status_code=status.HTTP_201_CREATED)
+async def create_ai_conversation(
+    body: AiConversationCreateRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> AiConversationSummaryDto:
+    now = datetime.now(timezone.utc)
+    conv = AiConversationModel(
+        id=str(uuid4()),
+        user_id=str(actor.id),
+        title=(body.title or "New conversation").strip()[:240] or "New conversation",
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(conv)
+    await session.commit()
+    return AiConversationSummaryDto(
+        id=conv.id,
+        title=conv.title,
+        preview="",
+        message_count=0,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
+@router.get("/ai/conversations/{conversation_id}", response_model=AiConversationDetailDto)
+async def get_ai_conversation(
+    conversation_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> AiConversationDetailDto:
+    uid = str(actor.id)
+    conv = await session.get(AiConversationModel, conversation_id)
+    if conv is None or conv.user_id != uid:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    rows = list(
+        await session.scalars(
+            select(AiMessageModel)
+            .where(AiMessageModel.conversation_id == conv.id, AiMessageModel.user_id == uid)
+            .order_by(AiMessageModel.created_at.asc())
+        )
+    )
+    return AiConversationDetailDto(
+        id=conv.id,
+        title=conv.title,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+        messages=[_deserialize_ai_message(r) for r in rows],
+    )
+
+
+@router.delete("/ai/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_ai_conversation(
+    conversation_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    uid = str(actor.id)
+    conv = await session.get(AiConversationModel, conversation_id)
+    if conv is None or conv.user_id != uid:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    await session.execute(
+        delete(AiMessageModel).where(
+            AiMessageModel.conversation_id == conv.id,
+            AiMessageModel.user_id == uid,
+        )
+    )
+    await session.delete(conv)
+    await session.commit()
+
+
+@router.post("/ai/invoices/{invoice_id}/share", response_model=AiGeneratedInvoiceDto)
+async def share_ai_invoice_to_client(
+    invoice_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    issue_use_case: IssueInvoiceDep,
+) -> AiGeneratedInvoiceDto:
+    """Issue a draft invoice generated by the AI assistant and share it with the project's client."""
+    if actor.role is UserRole.CUSTOMER:
+        raise HTTPException(status_code=403, detail="Only studio creators or admins can share invoices.")
+    try:
+        return await share_invoice_with_client(
+            session,
+            actor,
+            invoice_id,
+            issue_use_case=issue_use_case,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/creators/me/briefing/chat", response_model=BriefingChatResponse)
 async def chat_my_briefing(
     body: BriefingChatRequest,
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    issue_use_case: IssueInvoiceDep,
 ) -> BriefingChatResponse:
-    q = body.message.strip().lower()
-    # Explicit invoice drafting shortcut for creators/admins
-    if actor.role is not UserRole.CUSTOMER and any(
-        phrase in q for phrase in ("generate invoice", "create invoice", "draft invoice", "make invoice")
-    ):
-        scoped_ids = await _scoped_project_ids_for_actor(session, actor)
-        clients = await _load_live_new_clients(session, actor=actor, project_ids=scoped_ids)
-        lead = clients[0] if clients else None
-        client_name = lead.client_name if lead else "Studio Client"
-        client_email = lead.client_email if lead else actor.email
-        project_title = lead.project_title if lead else "Studio Production"
-        amount = lead.package_amount if (lead and lead.package_amount > 0) else 2500
-        m = re.search(r"[£$€]?(\d{3,6})", body.message)
-        if m:
-            amount = int(m.group(1))
-        inv = _generate_ai_invoice(
-            AiGenerateInvoiceRequest(
-                client_name=client_name,
-                client_email=client_email,
-                project_title=project_title,
-                amount=amount,
-                include_drone="drone" in q,
-                include_rehearsal="rehearsal" in q,
-            )
-        )
-        return BriefingChatResponse(
-            reply=f"I drafted creator invoice {inv.id} for {inv.client} ({inv.project}) totaling £{inv.amount:,}.",
-            generated_invoice=inv,
-        )
-
-    return await answer_user_question(
-        session,
-        actor,
-        body.message,
-        logistics_builder=_build_project_logistics,
-    )
+    return await _run_persisted_ai_chat(session, actor, body, issue_use_case=issue_use_case)
 
 
 @router.get("/creators/me/invoices/ai", response_model=list[AiGeneratedInvoiceDto])
@@ -1082,12 +1340,7 @@ async def chat_my_client_briefing(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> BriefingChatResponse:
-    return await answer_user_question(
-        session,
-        actor,
-        body.message,
-        logistics_builder=_build_project_logistics,
-    )
+    return await _run_persisted_ai_chat(session, actor, body)
 
 
 # ── Real-Time Direct Messaging Endpoints (Persisted in Postgres) ────────────

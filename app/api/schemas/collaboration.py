@@ -145,6 +145,8 @@ class AiInvoiceLineItemDto(BaseModel):
 
 class AiGeneratedInvoiceDto(BaseModel):
     id: str
+    number: str | None = None
+    project_id: str | None = None
     client: str
     client_email: str
     project: str
@@ -152,9 +154,14 @@ class AiGeneratedInvoiceDto(BaseModel):
     due: str
     amount: int
     subtotal: int
+    total_minor: int = 0
+    currency: str = "GBP"
     tax_rate: int = 0
     tax_amount: int = 0
-    status: Literal["Paid", "Outstanding", "Overdue"] = "Outstanding"
+    status: Literal["Draft", "Issued", "Paid", "Outstanding", "Overdue"] = "Draft"
+    invoice_status: str = "draft"
+    pdf_url: str | None = None
+    shared_with_client: bool = False
     notes: str
     generated_by_ai: bool = True
     line_items: list[AiInvoiceLineItemDto] = Field(default_factory=list)
@@ -356,18 +363,52 @@ class CreatorBriefingResponse(BaseModel):
 
 
 class BriefingChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=1000)
+    message: str = Field(min_length=1, max_length=2000)
     images: list[str] = Field(default_factory=list)
+    conversation_id: str | None = None
 
 
 class BriefingChatResponse(BaseModel):
     reply: str
+    conversation_id: str | None = None
+    conversation_title: str | None = None
     suggested_links: list[BriefingActionItemResponse] = Field(default_factory=list)
     generated_invoice: AiGeneratedInvoiceDto | None = None
     weather_forecast: NextProjectWeatherDto | None = None
     images: list[AiVisualAttachmentDto] = Field(default_factory=list)
     new_clients: list[NewClientNotificationDto] = Field(default_factory=list)
     pending_messages: list[PendingClientMessageDto] = Field(default_factory=list)
+
+
+class AiConversationCreateRequest(BaseModel):
+    title: str = Field(default="New conversation", max_length=240)
+
+
+class AiConversationSummaryDto(BaseModel):
+    id: str
+    title: str
+    preview: str = ""
+    message_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class AiMessageDto(BaseModel):
+    id: str
+    conversation_id: str
+    sender: Literal["user", "ai"]
+    body: str
+    suggested_links: list[BriefingActionItemResponse] = Field(default_factory=list)
+    generated_invoice: AiGeneratedInvoiceDto | None = None
+    created_at: datetime
+
+
+class AiConversationDetailDto(BaseModel):
+    id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    messages: list[AiMessageDto] = Field(default_factory=list)
 
 
 # ── Creator Team Management & Individual Project Settings ────────────────────

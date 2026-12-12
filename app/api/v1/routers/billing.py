@@ -9,9 +9,11 @@ Three routers in one module because they are one aggregate:
 """
 
 from datetime import datetime, timezone
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     RenderInvoiceDep,
@@ -19,6 +21,7 @@ from app.api.deps import (
     ConfirmRefundDep,
     CreateInvoiceDep,
     CurrentActiveUserDep,
+    OptionalStorageDep,
     PaymentsDep,
     GetInvoiceDep,
     HandleGatewayEventDep,
@@ -31,11 +34,18 @@ from app.api.deps import (
     PaginationDep,
     RecordPaymentDep,
     get_bank_details,
+    get_issuer_identity,
     RefundPaymentDep,
     StartBankTransferDep,
     StartCheckoutDep,
     VoidInvoiceDep,
 )
+from app.domain.services.invoice_renderer import IssuerIdentity
+from app.infrastructure.database import get_session
+from app.infrastructure.models.creator_studio import CreatorStudioModel
+from app.infrastructure.models.invoice import InvoiceModel
+from app.infrastructure.models.project import ProjectModel
+from app.infrastructure.models.user import UserModel
 from app.api.schemas.billing import (
     BankTransferFundingResponse,
     MarkFundsHandledRequest,
@@ -594,12 +604,99 @@ def _pdf(document, *, save: bool = False) -> Response:
     )
 
 
+async def _resolve_creator_issuer(
+    session: AsyncSession,
+    storage: OptionalStorageDep,
+    invoice_id: UUID,
+) -> IssuerIdentity:
+    """Resolve the creator's studio details and logo for branded invoice PDFs."""
+    default = get_issuer_identity()
+    inv_row = await session.get(InvoiceModel, str(invoice_id))
+    if inv_row is None:
+        return default
+
+    creator_id: str | None = None
+    proj_row = await session.get(ProjectModel, inv_row.project_id)
+    if proj_row and proj_row.creator_id:
+        creator_id = proj_row.creator_id
+    elif inv_row.issued_by_id:
+        creator_id = inv_row.issued_by_id
+
+    if not creator_id:
+        return default
+
+    studio = await session.get(CreatorStudioModel, creator_id)
+    creator_user = await session.get(UserModel, creator_id)
+
+    name = (
+        (studio.studio_name.strip() if studio and studio.studio_name else "")
+        or (creator_user.full_name.strip() if creator_user else "")
+        or default.name
+    )
+    location_parts = [
+        p.strip()
+        for p in (
+            studio.city if studio else "",
+            studio.country if studio else "",
+        )
+        if p and p.strip()
+    ]
+    address = ", ".join(location_parts) if location_parts else default.address
+    email = (
+        (studio.primary_email.strip() if studio and studio.primary_email else "")
+        or (creator_user.email if creator_user else "")
+        or default.email
+    )
+    phone = (
+        (studio.phone.strip() if studio and studio.phone else "")
+        or (creator_user.phone if creator_user and creator_user.phone else "")
+        or default.phone
+    )
+    tagline = (
+        studio.specialization.strip()
+        if studio and studio.specialization
+        else "Photography & Cinematography Studio"
+    )
+    vat_num = (
+        studio.tax_id.strip()
+        if studio and studio.tax_id and studio.tax_id.strip()
+        else default.vat_number
+    )
+
+    logo_bytes: bytes | None = None
+    if creator_user and creator_user.avatar_key and storage is not None:
+        try:
+            logo_bytes = await storage.read(key=creator_user.avatar_key)
+        except Exception:
+            logo_bytes = None
+
+    return IssuerIdentity(
+        name=name,
+        address=address,
+        email=email,
+        phone=phone,
+        company_number=default.company_number,
+        vat_number=vat_num,
+        tagline=tagline,
+        logo_bytes=logo_bytes,
+    )
+
+
 @admin_router.get("/invoices/{invoice_id}/pdf")
 async def invoice_pdf_admin(
-    invoice_id: UUID, actor: CurrentActiveUserDep, render: RenderInvoiceDep
+    invoice_id: UUID,
+    actor: CurrentActiveUserDep,
+    render: RenderInvoiceDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep,
+    save: bool = Query(False, description="Serve as a download rather than inline"),
 ) -> Response:
-    """The invoice as a PDF, for whoever raised it."""
-    return _pdf(await render.execute(actor=actor, invoice_id=invoice_id))
+    """The creator-branded invoice as a PDF, for whoever raised it."""
+    issuer = await _resolve_creator_issuer(session, storage, invoice_id)
+    return _pdf(
+        await render.execute(actor=actor, invoice_id=invoice_id, issuer_override=issuer),
+        save=save,
+    )
 
 
 @router.get("/invoices/{invoice_id}/pdf")
@@ -607,12 +704,13 @@ async def my_invoice_pdf(
     invoice_id: UUID,
     actor: CurrentActiveUserDep,
     render: RenderInvoiceDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep,
     save: bool = Query(False, description="Serve as a download rather than inline"),
 ) -> Response:
-    """The invoice as a PDF, for the customer it was raised against.
-
-    Generated per request rather than stored: the document is derived
-    entirely from the invoice, and a stored copy is one that can disagree
-    with the record after a payment lands.
-    """
-    return _pdf(await render.execute(actor=actor, invoice_id=invoice_id), save=save)
+    """The creator-branded invoice as a PDF, for the customer it was raised against."""
+    issuer = await _resolve_creator_issuer(session, storage, invoice_id)
+    return _pdf(
+        await render.execute(actor=actor, invoice_id=invoice_id, issuer_override=issuer),
+        save=save,
+    )

@@ -1,21 +1,22 @@
-"""An invoice as a PDF, drawn with ReportLab.
+"""Luxury editorial invoice PDF renderer powered by ReportLab + Pillow.
 
-ReportLab rather than an HTML-to-PDF engine on purpose. WeasyPrint and its
-relatives need cairo and pango present in the image; this is pure Python on
-top of a dependency the project already carries for renditions, so the Docker
-build stays a `pip install` and nothing else.
-
-The layout is plain by intention. An invoice is read by somebody deciding
-whether to pay it and later by an accountant reconciling it, and both want the
-number, the amount and the date to be findable in one glance.
+Draws a bespoke studio-branded invoice featuring:
+- Deep forest/noir masthead banner with warm gold accent rule
+- Creator's uploaded studio logo (or a gold-rimmed monogram crest fallback)
+- Creator studio details (name, specialization tagline, address, email, phone, tax/VAT)
+- Client & project details cards
+- Clean zebra-striped itemized table with automatic multi-page continuation
+- Highlighted totals card and payment instructions / notes footer
 """
 
 from datetime import datetime, timezone
 from io import BytesIO
 
+from PIL import Image, ImageOps
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdfcanvas
 
 from app.core.display import DISPLAY_TZ
@@ -27,45 +28,91 @@ from app.domain.services.invoice_renderer import (
     RenderedDocument,
 )
 
-#: The studio's gold, as close as a document without the brand fonts gets.
-GOLD = colors.Color(0.788, 0.659, 0.416)
-INK = colors.Color(0.067, 0.055, 0.039)
-FAINT = colors.Color(0.45, 0.43, 0.40)
-RULE = colors.Color(0.87, 0.85, 0.81)
+# Brand editorial palette
+FOREST = colors.Color(0.043, 0.122, 0.102)       # #0B1F1A deep studio forest
+FOREST_SOFT = colors.Color(0.082, 0.192, 0.161)  # #153129
+GOLD = colors.Color(0.788, 0.659, 0.416)         # #C9A86A warm studio gold
+GOLD_PALE = colors.Color(0.976, 0.961, 0.929)    # #F9F5ED soft cream accent
+CANVAS = colors.Color(0.984, 0.976, 0.961)       # #FBF9F5 warm ivory card fill
+INK = colors.Color(0.082, 0.075, 0.063)          # #151310 rich charcoal
+MUTED = colors.Color(0.42, 0.40, 0.37)
+RULE = colors.Color(0.88, 0.86, 0.82)
+EMERALD = colors.Color(0.078, 0.478, 0.306)
+AMBER = colors.Color(0.68, 0.39, 0.08)
+CRIMSON = colors.Color(0.72, 0.16, 0.16)
 
 PAGE_W, PAGE_H = A4
-MARGIN = 20 * mm
+MARGIN = 18 * mm
+CONTENT_W = PAGE_W - 2 * MARGIN
+FLOOR = MARGIN + 68
+TOTALS_HEIGHT = 96
 
-#: Nothing in the body is drawn below this. The footer lives under it, and a
-#: table that runs past it does not wrap — it draws at a negative coordinate,
-#: off the paper, silently. An itemised invoice losing its own total that way
-#: is the worst kind of bug on a financial document.
-FLOOR = MARGIN + 70
+_SYMBOLS = {"GBP": "£", "USD": "$", "EUR": "€", "NGN": "NGN ", "CAD": "CA$", "AUD": "A$"}
 
-#: What the totals block needs. Checked before starting it rather than after.
-TOTALS_HEIGHT = 80
-
-_SYMBOLS = {"GBP": "£", "USD": "$", "EUR": "€"}
-
-#: How a settlement state should read to a person holding the paper.
-_STATE = {
-    Settlement.PAID: "PAID IN FULL",
-    Settlement.PART_PAID: "PART PAID",
-    Settlement.OVERDUE: "OVERDUE",
-    Settlement.UNPAID: "",
+_STATE_META = {
+    Settlement.PAID: ("PAID IN FULL", EMERALD),
+    Settlement.PART_PAID: ("PART PAID", AMBER),
+    Settlement.OVERDUE: ("OVERDUE", CRIMSON),
+    Settlement.UNPAID: ("UNPAID", GOLD),
 }
 
 
 def money(minor: int, currency: str) -> str:
-    symbol = _SYMBOLS.get(currency.upper())
+    cur = (currency or "GBP").upper()
+    symbol = _SYMBOLS.get(cur)
     body = f"{minor / 100:,.2f}"
-    return f"{symbol}{body}" if symbol else f"{body} {currency.upper()}"
+    return f"{symbol}{body}" if symbol else f"{cur} {body}"
 
 
 def _date(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return f"{value.astimezone(DISPLAY_TZ):%-d %B %Y}"
+
+
+def _initials(name: str) -> str:
+    parts = [p for p in (name or "CM").strip().split() if p]
+    if not parts:
+        return "CM"
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return f"{parts[0][0]}{parts[1][0]}".upper()
+
+
+def _prepare_logo_reader(logo_bytes: bytes | None) -> ImageReader | None:
+    if not logo_bytes:
+        return None
+    try:
+        with Image.open(BytesIO(logo_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            img = ImageOps.fit(img.convert("RGBA"), (240, 240), method=Image.Resampling.LANCZOS)
+            bg = Image.new("RGB", (240, 240), (255, 255, 255))
+            bg.paste(img, mask=img.split()[3])
+            out = BytesIO()
+            bg.save(out, format="PNG")
+            out.seek(0)
+            return ImageReader(out)
+    except Exception:
+        return None
+
+
+def _wrap_text(text: str, max_chars: int) -> list[str]:
+    words = (text or "").split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        candidate = f"{cur} {w}".strip() if cur else w
+        if len(candidate) <= max_chars:
+            cur = candidate
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w[:max_chars]
+    if cur:
+        lines.append(cur)
+    return lines
 
 
 class ReportLabInvoiceRenderer(InvoiceRenderer):
@@ -77,17 +124,32 @@ class ReportLabInvoiceRenderer(InvoiceRenderer):
         bill_to: str,
         project_title: str,
         bank: BankTransferDetails | None = None,
+        bill_to_email: str | None = None,
+        bill_to_phone: str | None = None,
+        project_location: str | None = None,
+        project_date: str | None = None,
     ) -> RenderedDocument:
         buffer = BytesIO()
         c = pdfcanvas.Canvas(buffer, pagesize=A4)
-        c.setTitle(f"Invoice {invoice.number or 'draft'}")
+        c.setTitle(f"Invoice {invoice.number or 'Draft'} — {issuer.name}")
         c.setAuthor(issuer.name)
 
         y = self._header(c, invoice, issuer)
-        y = self._parties(c, y, issuer, bill_to, project_title)
+        y = self._parties_and_meta(
+            c,
+            y,
+            invoice,
+            issuer,
+            bill_to=bill_to,
+            bill_to_email=bill_to_email,
+            bill_to_phone=bill_to_phone,
+            project_title=project_title,
+            project_location=project_location,
+            project_date=project_date,
+        )
         y = self._lines(c, y, invoice)
         y = self._totals(c, y, invoice, issuer)
-        y = self._how_to_pay(c, y, invoice, bank)
+        y = self._notes_and_payment(c, y, invoice, bank)
         self._footer(c, invoice, issuer)
 
         c.showPage()
@@ -95,249 +157,406 @@ class ReportLabInvoiceRenderer(InvoiceRenderer):
         return RenderedDocument(
             data=buffer.getvalue(),
             content_type="application/pdf",
-            # Named by its number so a folder of these sorts usefully.
             filename=f"Invoice-{invoice.number or 'draft'}.pdf",
         )
 
-    # ── sections ─────────────────────────────────────────────────────────
+    # ── Luxury Masthead Header ───────────────────────────────────────────────
 
     def _header(self, c, invoice: Invoice, issuer: IssuerIdentity) -> float:
-        y = PAGE_H - MARGIN
+        banner_h = 40 * mm
+        banner_y = PAGE_H - banner_h
 
+        # Full-bleed deep forest header banner
+        c.setFillColor(FOREST)
+        c.rect(0, banner_y, PAGE_W, banner_h, stroke=0, fill=1)
+
+        # Warm gold accent bar beneath banner
         c.setFillColor(GOLD)
-        c.setFont("Helvetica-Bold", 8)
-        c.drawString(MARGIN, y, "C A B M O R A   M E D I A")
+        c.rect(0, banner_y - 2.2, PAGE_W, 2.2, stroke=0, fill=1)
 
-        c.setFillColor(INK)
-        c.setFont("Helvetica-Bold", 26)
-        c.drawRightString(PAGE_W - MARGIN, y - 4, "INVOICE")
+        # Left side: Creator Logo or bespoke gold monogram crest
+        logo_size = 18 * mm
+        logo_x = MARGIN
+        logo_y = banner_y + (banner_h - logo_size) / 2
 
-        c.setFillColor(FAINT)
-        c.setFont("Helvetica", 10)
-        c.drawRightString(PAGE_W - MARGIN, y - 20, invoice.number or "DRAFT — not issued")
+        logo_reader = _prepare_logo_reader(issuer.logo_bytes)
+        if logo_reader is not None:
+            c.setStrokeColor(GOLD)
+            c.setLineWidth(1.2)
+            c.roundRect(logo_x - 1, logo_y - 1, logo_size + 2, logo_size + 2, 4, stroke=1, fill=0)
+            c.drawImage(
+                logo_reader,
+                logo_x,
+                logo_y,
+                width=logo_size,
+                height=logo_size,
+                preserveAspectRatio=True,
+                mask="auto",
+            )
+        else:
+            cx = logo_x + logo_size / 2
+            cy = logo_y + logo_size / 2
+            c.setFillColor(FOREST_SOFT)
+            c.setStrokeColor(GOLD)
+            c.setLineWidth(1.5)
+            c.circle(cx, cy, logo_size / 2, stroke=1, fill=1)
+            c.setFillColor(GOLD)
+            c.setFont("Times-Bold", 16)
+            c.drawCentredString(cx, cy - 5.5, _initials(issuer.name))
 
-        # A state worth seeing before reading anything else.
-        stamp = _STATE.get(invoice.settlement, "")
-        if stamp:
-            c.setFillColor(GOLD if invoice.settlement is Settlement.PAID else colors.Color(0.6, 0.27, 0.15))
-            c.setFont("Helvetica-Bold", 10)
-            c.drawRightString(PAGE_W - MARGIN, y - 36, stamp)
+        text_x = logo_x + logo_size + 5.5 * mm
+        c.setFillColor(colors.white)
+        c.setFont("Times-Bold", 18)
+        c.drawString(text_x, banner_y + banner_h - 15.5 * mm, issuer.name[:34])
 
-        y -= 46
+        tagline = (issuer.tagline or "Photography & Cinematography Studio").strip()
+        c.setFillColor(GOLD)
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawString(text_x, banner_y + banner_h - 21.5 * mm, tagline[:50].upper())
+
+        contact_line = "  ·  ".join(p for p in (issuer.email, issuer.phone) if p)
+        if contact_line:
+            c.setFillColor(colors.Color(0.84, 0.85, 0.83))
+            c.setFont("Helvetica", 8)
+            c.drawString(text_x, banner_y + banner_h - 27.5 * mm, contact_line[:60])
+
+        # Right side: INVOICE title, number & status badge
+        right_x = PAGE_W - MARGIN
+        c.setFillColor(colors.white)
+        c.setFont("Times-Bold", 24)
+        c.drawRightString(right_x, banner_y + banner_h - 15 * mm, "INVOICE")
+
+        inv_label = invoice.number or "DRAFT PREVIEW"
+        c.setFillColor(GOLD)
+        c.setFont("Helvetica-Bold", 10)
+        c.drawRightString(right_x, banner_y + banner_h - 21.5 * mm, inv_label)
+
+        # Status badge pill
+        if invoice.status is InvoiceStatus.DRAFT:
+            badge_text, badge_color = "DRAFT", AMBER
+        elif invoice.status is InvoiceStatus.VOID:
+            badge_text, badge_color = "VOID", CRIMSON
+        else:
+            badge_text, badge_color = _STATE_META.get(invoice.settlement, ("ISSUED", GOLD))
+
+        pill_w = max(24 * mm, len(badge_text) * 2.1 * mm + 8 * mm)
+        pill_h = 5.5 * mm
+        pill_x = right_x - pill_w
+        pill_y = banner_y + 7.5 * mm
+        c.setFillColor(badge_color)
+        c.roundRect(pill_x, pill_y, pill_w, pill_h, 2.5 * mm, stroke=0, fill=1)
+        c.setFillColor(colors.white)
+        c.setFont("Helvetica-Bold", 7)
+        c.drawCentredString(pill_x + pill_w / 2, pill_y + 1.8 * mm, badge_text)
+
+        return banner_y - 12 * mm
+
+    # ── Parties & Project Metadata Cards ────────────────────────────────────
+
+    def _parties_and_meta(
+        self,
+        c,
+        y: float,
+        invoice: Invoice,
+        issuer: IssuerIdentity,
+        *,
+        bill_to: str,
+        bill_to_email: str | None,
+        bill_to_phone: str | None,
+        project_title: str,
+        project_location: str | None,
+        project_date: str | None,
+    ) -> float:
+        card_h = 34 * mm
+        card_y = y - card_h
+
+        # Soft ivory backdrop card spanning full content width
+        c.setFillColor(CANVAS)
         c.setStrokeColor(RULE)
         c.setLineWidth(0.7)
-        c.line(MARGIN, y, PAGE_W - MARGIN, y)
-        return y - 18
+        c.roundRect(MARGIN, card_y, CONTENT_W, card_h, 3 * mm, stroke=1, fill=1)
 
-    def _parties(self, c, y: float, issuer: IssuerIdentity, bill_to: str, project_title: str) -> float:
-        right = PAGE_W / 2 + 6 * mm
+        col1_x = MARGIN + 5 * mm
+        col2_x = MARGIN + CONTENT_W * 0.36
+        col3_x = MARGIN + CONTENT_W * 0.69
 
-        c.setFillColor(FAINT)
+        # Subtle vertical dividers
+        c.setStrokeColor(RULE)
+        c.setLineWidth(0.5)
+        c.line(col2_x - 3 * mm, card_y + 4 * mm, col2_x - 3 * mm, y - 4 * mm)
+        c.line(col3_x - 3 * mm, card_y + 4 * mm, col3_x - 3 * mm, y - 4 * mm)
+
+        top = y - 6.5 * mm
+
+        # Column 1: FROM (Creator Studio)
+        c.setFillColor(GOLD)
         c.setFont("Helvetica-Bold", 7)
-        c.drawString(MARGIN, y, "FROM")
-        c.drawString(right, y, "BILL TO")
-
+        c.drawString(col1_x, top, "FROM")
         c.setFillColor(INK)
-        c.setFont("Helvetica-Bold", 10)
-        c.drawString(MARGIN, y - 14, issuer.name)
-        c.drawString(right, y - 14, bill_to)
-
-        c.setFont("Helvetica", 9)
-        c.setFillColor(FAINT)
-        line = y - 27
-        for part in issuer.address.split(", "):
-            c.drawString(MARGIN, line, part)
-            line -= 11
-        c.drawString(MARGIN, line, issuer.email)
-        line -= 11
-        c.drawString(MARGIN, line, issuer.phone)
-
-        # Only what is true. Both are omitted entirely when unset.
-        if issuer.company_number:
-            line -= 11
-            c.drawString(MARGIN, line, f"Company no. {issuer.company_number}")
+        c.setFont("Helvetica-Bold", 9.5)
+        c.drawString(col1_x, top - 12, issuer.name[:28])
+        c.setFillColor(MUTED)
+        c.setFont("Helvetica", 8)
+        ly = top - 23
+        for part in [p.strip() for p in (issuer.address or "").split(",") if p.strip()][:2]:
+            c.drawString(col1_x, ly, part[:32])
+            ly -= 10
+        if issuer.email:
+            c.drawString(col1_x, ly, issuer.email[:32])
+            ly -= 10
+        if issuer.phone:
+            c.drawString(col1_x, ly, issuer.phone[:32])
+            ly -= 10
         if issuer.vat_number:
-            line -= 11
-            c.drawString(MARGIN, line, f"VAT no. {issuer.vat_number}")
+            c.drawString(col1_x, ly, f"Tax / VAT: {issuer.vat_number}"[:32])
 
-        c.drawString(right, y - 27, project_title)
-        return min(line, y - 27) - 24
+        # Column 2: BILL TO (Client)
+        c.setFillColor(GOLD)
+        c.setFont("Helvetica-Bold", 7)
+        c.drawString(col2_x, top, "BILL TO")
+        c.setFillColor(INK)
+        c.setFont("Helvetica-Bold", 9.5)
+        c.drawString(col2_x, top - 12, (bill_to or "Client")[:28])
+        c.setFillColor(MUTED)
+        c.setFont("Helvetica", 8)
+        ry = top - 23
+        if bill_to_email:
+            c.drawString(col2_x, ry, bill_to_email[:32])
+            ry -= 10
+        if bill_to_phone:
+            c.drawString(col2_x, ry, bill_to_phone[:32])
+            ry -= 10
+        c.setFillColor(INK)
+        c.setFont("Helvetica-Bold", 8)
+        c.drawString(col2_x, ry - 2, f"Project: {project_title[:24]}")
+        if project_location:
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica", 7.5)
+            c.drawString(col2_x, ry - 12, project_location[:32])
+
+        # Column 3: INVOICE SUMMARY DATES
+        c.setFillColor(GOLD)
+        c.setFont("Helvetica-Bold", 7)
+        c.drawString(col3_x, top, "INVOICE DETAILS")
+        meta_rows = [
+            ("Issued:", _date(invoice.issued_at) if invoice.issued_at else "Draft (Not issued)"),
+            ("Due Date:", _date(invoice.due_at)),
+            ("Currency:", (invoice.currency or "GBP").upper()),
+        ]
+        if project_date:
+            meta_rows.append(("Event Date:", project_date))
+        my = top - 13
+        for k, v in meta_rows:
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica", 8)
+            c.drawString(col3_x, my, k)
+            c.setFillColor(INK)
+            c.setFont("Helvetica-Bold", 8)
+            c.drawRightString(MARGIN + CONTENT_W - 4 * mm, my, v[:20])
+            my -= 12
+
+        return card_y - 10 * mm
+
+    # ── Itemized Table ───────────────────────────────────────────────────────
 
     def _lines(self, c, y: float, invoice: Invoice) -> float:
-        qty_x = PAGE_W - MARGIN - 95 * mm
-        unit_x = PAGE_W - MARGIN - 55 * mm
-        amount_x = PAGE_W - MARGIN
+        qty_x = PAGE_W - MARGIN - 66 * mm
+        unit_x = PAGE_W - MARGIN - 36 * mm
+        amount_x = PAGE_W - MARGIN - 4 * mm
 
-        self._columns(c, y)
-        y -= 24
+        y = self._columns(c, y)
 
-        c.setFont("Helvetica", 10)
-        for item in invoice.line_items:
-            if y < FLOOR:
+        for idx, item in enumerate(invoice.line_items):
+            desc_lines = _wrap_text(item.description, 52) or ["Photography / Video Services"]
+            row_h = max(10 * mm, (len(desc_lines) * 4.5 + 5.5) * mm)
+            if y - row_h < FLOOR:
                 y = self._continue(c, invoice)
-            c.setFillColor(INK)
-            # Truncated rather than wrapped: a description long enough to wrap
-            # belongs in the notes, and a silently reflowed table is worse to
-            # reconcile than a clipped one.
-            c.drawString(MARGIN, y, item.description[:58])
-            c.drawRightString(qty_x, y, str(item.quantity))
-            c.drawRightString(unit_x, y, money(item.unit_amount_minor, invoice.currency))
-            c.drawRightString(amount_x, y, money(item.amount_minor, invoice.currency))
-            y -= 8
-            c.setStrokeColor(RULE)
-            c.line(MARGIN, y, PAGE_W - MARGIN, y)
-            y -= 16
 
-        return y - 6
+            row_bottom = y - row_h
+            if idx % 2 == 1:
+                c.setFillColor(GOLD_PALE)
+                c.rect(MARGIN, row_bottom, CONTENT_W, row_h, stroke=0, fill=1)
 
-    def _continue(self, c, invoice: Invoice) -> float:
-        """Start a fresh page and say what it belongs to.
-
-        A second sheet with no invoice number on it is a page that gets
-        separated from the first and never reunited.
-        """
-        c.showPage()
-        y = PAGE_H - MARGIN
-
-        c.setFillColor(FAINT)
-        c.setFont("Helvetica", 9)
-        c.drawString(MARGIN, y, f"Invoice {invoice.number or 'draft'} — continued")
-        y -= 16
-        c.setStrokeColor(RULE)
-        c.setLineWidth(0.7)
-        c.line(MARGIN, y, PAGE_W - MARGIN, y)
-        y -= 18
-
-        self._columns(c, y)
-        c.setFont("Helvetica", 10)
-        return y - 24
-
-    @staticmethod
-    def _columns(c, y: float) -> None:
-        qty_x = PAGE_W - MARGIN - 95 * mm
-        unit_x = PAGE_W - MARGIN - 55 * mm
-
-        c.setFillColor(FAINT)
-        c.setFont("Helvetica-Bold", 7)
-        c.drawString(MARGIN, y, "DESCRIPTION")
-        c.drawRightString(qty_x, y, "QTY")
-        c.drawRightString(unit_x, y, "UNIT")
-        c.drawRightString(PAGE_W - MARGIN, y, "AMOUNT")
-        c.setStrokeColor(RULE)
-        c.setLineWidth(0.7)
-        c.line(MARGIN, y - 8, PAGE_W - MARGIN, y - 8)
-
-    def _totals(self, c, y: float, invoice: Invoice, issuer: IssuerIdentity) -> float:
-        # The one block that must never be orphaned — an invoice whose amount
-        # due fell off the bottom is worse than no invoice.
-        if y - TOTALS_HEIGHT < FLOOR:
-            y = self._continue(c, invoice) + 24
-
-        label_x = PAGE_W - MARGIN - 55 * mm
-        value_x = PAGE_W - MARGIN
-
-        rows: list[tuple[str, str, bool]] = [
-            ("Total", money(invoice.total_minor, invoice.currency), False)
-        ]
-        if invoice.paid_minor:
-            rows.append(("Paid", f"-{money(invoice.paid_minor, invoice.currency)}", False))
-        rows.append(("Amount due", money(invoice.due_minor, invoice.currency), True))
-
-        for label, value, emphasis in rows:
-            if emphasis:
-                y -= 4
-                c.setStrokeColor(RULE)
-                c.line(label_x - 10 * mm, y + 12, value_x, y + 12)
-            c.setFillColor(INK if emphasis else FAINT)
-            c.setFont("Helvetica-Bold" if emphasis else "Helvetica", 12 if emphasis else 10)
-            c.drawRightString(label_x, y, label)
-            c.drawRightString(value_x, y, value)
-            y -= 18
-
-        # VAT registration is a fact about the issuer, not about the invoice.
-        if not issuer.vat_number:
-            # Said plainly so nobody wonders whether VAT was forgotten.
-            c.setFillColor(FAINT)
-            c.setFont("Helvetica-Oblique", 8)
-            c.drawRightString(value_x, y, "No VAT charged.")
-            y -= 14
-
-        return y
-
-    def _how_to_pay(
-        self, c, y: float, invoice: Invoice, bank: BankTransferDetails | None
-    ) -> float:
-        """Where to send the money, and what to write on it.
-
-        The reference is the operationally important line, not the account
-        number. A transfer arrives as an amount from a name, and without the
-        invoice number on it somebody has to guess which of four outstanding
-        invoices it settles — which they will eventually guess wrong.
-
-        Nothing is printed for a draft (it is not payable), for a settled
-        invoice (it is not owed), or where the account has not been
-        configured. The last of those says to get in touch instead: an
-        invented sort code is worse than none.
-        """
-        if invoice.status is not InvoiceStatus.ISSUED or invoice.due_minor <= 0:
-            return y
-
-        y -= 26
-        if y < FLOOR + 60:
-            y = self._continue(c, invoice) + 24
-
-        c.setFillColor(FAINT)
-        c.setFont("Helvetica-Bold", 8)
-        c.drawString(MARGIN, y, "HOW TO PAY")
-        y -= 16
-
-        if bank is None:
+            text_y = y - 6.2 * mm
             c.setFillColor(INK)
             c.setFont("Helvetica", 9.5)
-            c.drawString(
-                MARGIN, y, "Please get in touch and we will send payment details."
-            )
-            return y - 14
+            for dl in desc_lines:
+                c.drawString(MARGIN + 4 * mm, text_y, dl)
+                text_y -= 4.5 * mm
 
-        c.setFillColor(INK)
-        c.setFont("Helvetica", 9.5)
-        c.drawString(MARGIN, y, f"Bank transfer to {bank.account_name}")
-        y -= 13
-        c.setFillColor(FAINT)
-        c.setFont("Helvetica", 9)
-        c.drawString(
-            MARGIN,
-            y,
-            f"{bank.bank_name}  ·  Sort code {bank.sort_code}  ·  "
-            f"Account {bank.account_number}",
-        )
-        y -= 13
-        if bank.iban:
-            c.drawString(MARGIN, y, f"IBAN {bank.iban}")
-            y -= 13
-
-        if invoice.number:
+            first_y = y - 6.2 * mm
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica", 9.5)
+            c.drawRightString(qty_x, first_y, str(item.quantity))
+            c.drawRightString(unit_x, first_y, money(item.unit_amount_minor, invoice.currency))
             c.setFillColor(INK)
             c.setFont("Helvetica-Bold", 9.5)
-            c.drawString(MARGIN, y, f"Please quote {invoice.number} as the reference.")
-            y -= 14
+            c.drawRightString(amount_x, first_y, money(item.amount_minor, invoice.currency))
+
+            c.setStrokeColor(RULE)
+            c.setLineWidth(0.5)
+            c.line(MARGIN, row_bottom, MARGIN + CONTENT_W, row_bottom)
+            y = row_bottom
+
+        return y - 8 * mm
+
+    def _continue(self, c, invoice: Invoice) -> float:
+        c.showPage()
+        y = PAGE_H - MARGIN
+        c.setFillColor(FOREST)
+        c.setFont("Helvetica-Bold", 9)
+        c.drawString(MARGIN, y, f"Invoice {invoice.number or 'Draft'} — continued")
+        c.setStrokeColor(GOLD)
+        c.setLineWidth(1.0)
+        c.line(MARGIN, y - 4 * mm, MARGIN + CONTENT_W, y - 4 * mm)
+        return self._columns(c, y - 10 * mm)
+
+    @staticmethod
+    def _columns(c, y: float) -> float:
+        bar_h = 8.5 * mm
+        bar_y = y - bar_h
+        qty_x = PAGE_W - MARGIN - 66 * mm
+        unit_x = PAGE_W - MARGIN - 36 * mm
+        amount_x = PAGE_W - MARGIN - 4 * mm
+
+        c.setFillColor(FOREST)
+        c.roundRect(MARGIN, bar_y, CONTENT_W, bar_h, 1.8 * mm, stroke=0, fill=1)
+
+        c.setFillColor(GOLD)
+        c.setFont("Helvetica-Bold", 7.5)
+        ty = bar_y + 3 * mm
+        c.drawString(MARGIN + 4 * mm, ty, "DESCRIPTION")
+        c.drawRightString(qty_x, ty, "QTY")
+        c.drawRightString(unit_x, ty, "UNIT PRICE")
+        c.drawRightString(amount_x, ty, "AMOUNT")
+        return bar_y
+
+    # ── Totals Summary Box ──────────────────────────────────────────────────
+
+    def _totals(self, c, y: float, invoice: Invoice, issuer: IssuerIdentity) -> float:
+        if y - TOTALS_HEIGHT < FLOOR:
+            y = self._continue(c, invoice) - 6 * mm
+
+        box_w = 78 * mm
+        box_x = PAGE_W - MARGIN - box_w
+        rows: list[tuple[str, str, bool, colors.Color]] = [
+            ("Subtotal", money(invoice.total_minor, invoice.currency), False, INK),
+        ]
+        if invoice.paid_minor:
+            rows.append(("Amount Paid", f"-{money(invoice.paid_minor, invoice.currency)}", False, EMERALD))
+
+        row_y = y - 4 * mm
+        for label, value, _, col in rows:
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica", 9.5)
+            c.drawString(box_x + 4 * mm, row_y, label)
+            c.setFillColor(col)
+            c.setFont("Helvetica-Bold", 9.5)
+            c.drawRightString(PAGE_W - MARGIN - 4 * mm, row_y, value)
+            row_y -= 6.5 * mm
+
+        # Highlighted Balance Due bar
+        due_h = 11 * mm
+        due_y = row_y - due_h + 2 * mm
+        c.setFillColor(FOREST)
+        c.roundRect(box_x, due_y, box_w, due_h, 2 * mm, stroke=0, fill=1)
+        c.setFillColor(GOLD)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawString(box_x + 4 * mm, due_y + 3.8 * mm, "BALANCE DUE")
+        c.setFillColor(colors.white)
+        c.setFont("Helvetica-Bold", 12)
+        c.drawRightString(
+            PAGE_W - MARGIN - 4 * mm,
+            due_y + 3.4 * mm,
+            money(invoice.due_minor, invoice.currency),
+        )
+
+        after_y = due_y - 5 * mm
+        if not issuer.vat_number:
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica-Oblique", 7.5)
+            c.drawRightString(PAGE_W - MARGIN - 2 * mm, after_y, "No VAT charged.")
+            after_y -= 5 * mm
+
+        return after_y
+
+    # ── Notes & Payment Instructions ────────────────────────────────────────
+
+    def _notes_and_payment(
+        self, c, y: float, invoice: Invoice, bank: BankTransferDetails | None
+    ) -> float:
+        has_notes = bool(invoice.notes and invoice.notes.strip())
+        show_pay = invoice.status is InvoiceStatus.ISSUED and invoice.due_minor > 0
+        if not has_notes and not show_pay:
+            return y
+
+        y -= 6 * mm
+        if y < FLOOR + 35:
+            y = self._continue(c, invoice) - 8 * mm
+
+        if show_pay:
+            c.setFillColor(GOLD)
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(MARGIN, y, "PAYMENT INSTRUCTIONS")
+            y -= 5.5 * mm
+            if bank is None:
+                c.setFillColor(INK)
+                c.setFont("Helvetica", 9)
+                c.drawString(
+                    MARGIN,
+                    y,
+                    "Pay online directly via your Cabmora Client Portal, or contact the studio for bank details.",
+                )
+                y -= 6 * mm
+            else:
+                c.setFillColor(INK)
+                c.setFont("Helvetica-Bold", 9)
+                c.drawString(MARGIN, y, f"Bank Transfer to {bank.account_name}")
+                y -= 4.8 * mm
+                c.setFillColor(MUTED)
+                c.setFont("Helvetica", 8.5)
+                c.drawString(
+                    MARGIN,
+                    y,
+                    f"{bank.bank_name}  ·  Sort code {bank.sort_code}  ·  Account {bank.account_number}"
+                    + (f"  ·  IBAN {bank.iban}" if bank.iban else ""),
+                )
+                y -= 4.8 * mm
+                if invoice.number:
+                    c.setFillColor(INK)
+                    c.setFont("Helvetica-Bold", 8.5)
+                    c.drawString(MARGIN, y, f"Reference: {invoice.number}")
+                    y -= 6 * mm
+
+        if has_notes:
+            y -= 2 * mm
+            c.setFillColor(GOLD)
+            c.setFont("Helvetica-Bold", 7.5)
+            c.drawString(MARGIN, y, "NOTES & TERMS")
+            y -= 5 * mm
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica", 8.5)
+            for line in _wrap_text(invoice.notes or "", 92)[:4]:
+                c.drawString(MARGIN, y, line)
+                y -= 4.5 * mm
+
         return y
 
+    # ── Branded Footer ──────────────────────────────────────────────────────
+
     def _footer(self, c, invoice: Invoice, issuer: IssuerIdentity) -> None:
-        y = MARGIN + 34
-
+        y = MARGIN + 10 * mm
         c.setStrokeColor(RULE)
-        c.line(MARGIN, y + 22, PAGE_W - MARGIN, y + 22)
+        c.setLineWidth(0.6)
+        c.line(MARGIN, y + 6 * mm, PAGE_W - MARGIN, y + 6 * mm)
 
-        c.setFillColor(FAINT)
-        c.setFont("Helvetica", 9)
-        issued = _date(invoice.issued_at) if invoice.issued_at else "not yet issued"
-        c.drawString(MARGIN, y + 8, f"Issued {issued}    Due {_date(invoice.due_at)}")
-
-        if invoice.notes:
-            c.drawString(MARGIN, y - 6, invoice.notes[:110])
-
+        c.setFillColor(MUTED)
         c.setFont("Helvetica", 8)
-        c.drawRightString(
-            PAGE_W - MARGIN, y - 6, f"{issuer.name} · {issuer.email}"
-        )
+        c.drawString(MARGIN, y + 1 * mm, f"Thank you for choosing {issuer.name}.")
+
+        right_parts = [issuer.name]
+        if issuer.email:
+            right_parts.append(issuer.email)
+        if issuer.company_number:
+            right_parts.append(f"Co. {issuer.company_number}")
+        c.drawRightString(PAGE_W - MARGIN, y + 1 * mm, "  ·  ".join(right_parts)[:85])

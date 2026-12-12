@@ -37,19 +37,36 @@ class RenderInvoice:
         self._issuer = issuer
         self._bank = bank
 
-    async def execute(self, *, actor: User, invoice_id: UUID) -> RenderedDocument:
+    async def execute(
+        self,
+        *,
+        actor: User,
+        invoice_id: UUID,
+        issuer_override: IssuerIdentity | None = None,
+    ) -> RenderedDocument:
         invoice = await self._get_invoice.execute(actor=actor, invoice_id=invoice_id)
 
         project = await self._projects.get_by_id(invoice.project_id)
         customer = await self._users.get_by_id(invoice.customer_id)
 
+        project_date_str = None
+        if project and getattr(project, "event_date", None):
+            try:
+                project_date_str = project.event_date.strftime("%d %B %Y")
+            except Exception:
+                project_date_str = str(project.event_date)
+
         return self._renderer.render(
             invoice,
             bank=self._bank,
-            issuer=self._issuer,
+            issuer=issuer_override or self._issuer,
             # Falls back rather than failing: a deleted customer row must not
             # make an issued invoice unprintable, because the invoice is the
             # record of what was owed regardless.
             bill_to=customer.full_name if customer else "Customer",
+            bill_to_email=customer.email if customer else None,
+            bill_to_phone=customer.phone if customer else None,
             project_title=project.title if project else "Photography services",
+            project_location=project.location if project and project.location else None,
+            project_date=project_date_str,
         )

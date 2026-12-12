@@ -32,6 +32,8 @@ class IssuerIdentity:
     phone: str
     company_number: str | None = None
     vat_number: str | None = None
+    tagline: str | None = None
+    logo_bytes: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,10 @@ class InvoiceRenderer(ABC):
         bill_to: str,
         project_title: str,
         bank: "BankTransferDetails | None" = None,
+        bill_to_email: str | None = None,
+        bill_to_phone: str | None = None,
+        project_location: str | None = None,
+        project_date: str | None = None,
     ) -> RenderedDocument:
         """One invoice as a file. `invoice` is a domain `Invoice`.
 

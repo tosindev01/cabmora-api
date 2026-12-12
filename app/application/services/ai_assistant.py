@@ -15,16 +15,19 @@ No other user's data is ever fetched or exposed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import re
 from typing import Any, Awaitable, Callable
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas.collaboration import (
+    AiGeneratedInvoiceDto,
+    AiInvoiceLineItemDto,
     BriefingActionItemResponse,
     BriefingChatResponse,
     NewClientNotificationDto,
@@ -34,6 +37,7 @@ from app.core.config import get_settings
 from app.domain.entities.user import User, UserRole
 from app.infrastructure.models.asset import AssetModel, StoredObjectModel
 from app.infrastructure.models.collaboration import (
+    AiMessageModel,
     CommunityCollaborationModel,
     CommunityFollowerModel,
     CommunityPostModel,
@@ -906,7 +910,11 @@ def _is_in_project_scope(ctx: UserDatabaseContext, q: str) -> bool:
     return any(k in cleaned for k in in_scope_keywords)
 
 
-async def _try_llm_reply(ctx: UserDatabaseContext, question: str) -> str | None:
+async def _try_llm_reply(
+    ctx: UserDatabaseContext,
+    question: str,
+    history: list[dict[str, str]] | None = None,
+) -> str | None:
     """Claude-first LLM synthesis strictly grounded on `ctx` and strictly locked to Cabmora's scope."""
     settings = get_settings()
     if (
@@ -966,14 +974,37 @@ async def _try_llm_reply(ctx: UserDatabaseContext, question: str) -> str | None:
         f'"{OUT_OF_SCOPE_REPLY}"\n\n'
         "4. RESPONSE STYLE:\n"
         "Use exact figures, dates, currencies, weather numbers, distances, statuses, and names from the "
-        "live JSON snapshot. Be helpful, structured, and concise."
+        "live JSON snapshot. Be helpful, structured, and concise. Never say you cannot generate invoices "
+        "for creators — if they ask to generate an invoice for a specific project, ask them to name the "
+        "project and amount so the studio invoice builder can create a branded PDF immediately."
     )
 
-    user_payload = (
+    snapshot_block = (
         f"LIVE USER DATABASE SNAPSHOT FOR user_id={uid} (JSON):\n"
-        f"{json.dumps(_build_llm_snapshot(ctx), default=str)}\n\n"
-        f"USER PROMPT: {question}"
+        f"{json.dumps(_build_llm_snapshot(ctx), default=str)}"
     )
+    claude_messages: list[dict[str, str]] = []
+    if history:
+        for turn in history[-10:]:
+            role = "user" if turn.get("role") == "user" else "assistant"
+            content = (turn.get("content") or "").strip()
+            if not content:
+                continue
+            # Anthropic requires strictly alternating user/assistant messages starting with user
+            if not claude_messages and role != "user":
+                continue
+            if claude_messages and claude_messages[-1]["role"] == role:
+                claude_messages[-1]["content"] += f"\n\n{content}"
+            else:
+                claude_messages.append({"role": role, "content": content[:2000]})
+
+    current_turn = f"{snapshot_block}\n\nUSER PROMPT: {question}"
+    if claude_messages and claude_messages[-1]["role"] == "user":
+        claude_messages[-1]["content"] += f"\n\n{current_turn}"
+    else:
+        claude_messages.append({"role": "user", "content": current_turn})
+
+    user_payload = current_turn
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
@@ -994,7 +1025,7 @@ async def _try_llm_reply(ctx: UserDatabaseContext, question: str) -> str | None:
                             "model": model_id,
                             "max_tokens": 2048,
                             "system": system_prompt,
-                            "messages": [{"role": "user", "content": user_payload}],
+                            "messages": claude_messages,
                         },
                     )
                     if resp.status_code == 200:
@@ -1168,12 +1199,359 @@ def _format_project_dossier(ctx: UserDatabaseContext, p: ScopedProjectView) -> s
     return "\n".join(lines)
 
 
+def _is_invoice_creation_prompt(q: str) -> bool:
+    """Detect creator requests to generate/create/draft/make/raise an invoice."""
+    return bool(
+        re.search(
+            r"\b(generate|create|make|draft|raise|prepare|build|issue|send)\b.{0,30}\binvoice\b",
+            q,
+        )
+    )
+
+
+def _is_share_confirmation_prompt(q: str) -> bool:
+    cleaned = q.strip().lower().rstrip(".!?")
+    if cleaned in {
+        "yes", "yeah", "yep", "sure", "ok", "okay", "please do", "go ahead",
+        "yes please", "share it", "send it", "issue it", "yes share it",
+        "yes send it", "yes issue it",
+    }:
+        return True
+    return bool(
+        re.search(
+            r"\b(yes|share|send|issue|deliver)\b.{0,30}\b(invoice|client|them|it)\b",
+            cleaned,
+        )
+    )
+
+
+def _extract_amount_minor(question: str) -> int | None:
+    """Extract an explicit currency/number amount from the prompt if specified."""
+    m = re.search(r"(?:£|\$|€|gbp|usd|eur|ngn)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", question, re.I)
+    if not m:
+        m = re.search(r"\bfor\s+([0-9][0-9,]*(?:\.[0-9]{1,2})?)\b", question, re.I)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1).replace(",", ""))
+        if val > 0:
+            return int(round(val * 100))
+    except ValueError:
+        return None
+    return None
+
+
+def _build_generated_invoice_dto(
+    inv: InvoiceModel,
+    items: list[InvoiceLineItemModel],
+    *,
+    project_title: str,
+    client_name: str,
+    client_email: str,
+) -> AiGeneratedInvoiceDto:
+    total_minor = sum(i.quantity * i.unit_amount_minor for i in items)
+    total_major = int(round(total_minor / 100))
+    is_issued = inv.status == "issued"
+    return AiGeneratedInvoiceDto(
+        id=inv.id,
+        number=inv.number,
+        project_id=inv.project_id,
+        client=client_name,
+        client_email=client_email,
+        project=project_title,
+        issued=_fmt_date(inv.issued_at) if inv.issued_at else "Draft (not yet issued)",
+        due=_fmt_date(inv.due_at),
+        amount=total_major,
+        subtotal=total_major,
+        total_minor=total_minor,
+        currency=inv.currency or "GBP",
+        tax_rate=0,
+        tax_amount=0,
+        status="Issued" if is_issued else "Draft",
+        invoice_status=inv.status,
+        pdf_url=f"/api/v1/admin/invoices/{inv.id}/pdf",
+        shared_with_client=is_issued,
+        notes=inv.notes or "",
+        generated_by_ai=True,
+        line_items=[
+            AiInvoiceLineItemDto(
+                id=li.id,
+                description=li.description,
+                quantity=li.quantity,
+                unit_price=int(round(li.unit_amount_minor / 100)),
+            )
+            for li in items
+        ],
+    )
+
+
+async def share_invoice_with_client(
+    session: AsyncSession,
+    actor: User,
+    invoice_id: str,
+    issue_use_case: Any | None = None,
+) -> AiGeneratedInvoiceDto:
+    """Issue a draft invoice (if still draft), notify the project's client via message,
+    and update any stored AI chat message card metadata so history stays in sync."""
+    inv = await session.get(InvoiceModel, invoice_id)
+    if inv is None:
+        raise ValueError("Invoice not found.")
+
+    proj = await session.get(ProjectModel, inv.project_id)
+    if proj is None:
+        raise ValueError("Project not found.")
+
+    if actor.role is UserRole.CREATOR and proj.creator_id not in (str(actor.id), None):
+        raise PermissionError("You do not have permission to share this invoice.")
+
+    if inv.status == "draft":
+        if issue_use_case is not None:
+            await issue_use_case.execute(actor=actor, invoice_id=UUID(inv.id))
+            await session.refresh(inv)
+        else:
+            now = datetime.now(timezone.utc)
+            year = now.year
+            existing_nums = list(
+                await session.scalars(
+                    select(InvoiceModel.number).where(InvoiceModel.number.like(f"INV-{year}-%"))
+                )
+            )
+            max_seq = 0
+            for num in existing_nums:
+                if num and num.startswith(f"INV-{year}-"):
+                    try:
+                        max_seq = max(max_seq, int(num.split("-")[-1]))
+                    except ValueError:
+                        pass
+            inv.number = f"INV-{year}-{max_seq + 1:04d}"
+            inv.status = "issued"
+            inv.issued_at = now
+            await session.flush()
+
+    items = list(
+        await session.scalars(
+            select(InvoiceLineItemModel)
+            .where(InvoiceLineItemModel.invoice_id == inv.id)
+            .order_by(InvoiceLineItemModel.position.asc())
+        )
+    )
+    total_minor = sum(i.quantity * i.unit_amount_minor for i in items)
+    customer = await session.get(UserModel, inv.customer_id) if inv.customer_id else None
+    client_name = customer.full_name if customer else "Client"
+    client_email = customer.email if customer else ""
+
+    # Notify client in the project's real-time Messages thread
+    now = datetime.now(timezone.utc)
+    msg_row = DirectMessageModel(
+        id=str(uuid4()),
+        project_id=proj.id,
+        project_title=proj.title,
+        customer_id=proj.customer_id,
+        customer_name=client_name,
+        customer_email=client_email,
+        sender_id=str(actor.id),
+        sender_role="creator" if actor.role is UserRole.CREATOR else "admin",
+        sender_name=actor.full_name or actor.email,
+        body=(
+            f"Hi {client_name.split()[0] if client_name else 'there'}, your invoice "
+            f"{inv.number or ''} for {proj.title} ({_fmt_money(total_minor, inv.currency)}, "
+            f"due {_fmt_date(inv.due_at)}) has been issued and is ready to view and pay in your Billing portal."
+        ),
+        attachment_url=f"/api/v1/invoices/{inv.id}/pdf",
+        read_by_creator=True,
+        read_by_customer=False,
+        created_at=now,
+    )
+    session.add(msg_row)
+
+    dto = _build_generated_invoice_dto(
+        inv,
+        items,
+        project_title=proj.title,
+        client_name=client_name,
+        client_email=client_email,
+    )
+
+    # Update any saved AI chat message metadata that holds this invoice card
+    ai_msgs = list(
+        await session.scalars(
+            select(AiMessageModel).where(
+                AiMessageModel.user_id == str(actor.id),
+                AiMessageModel.metadata_json.is_not(None),
+                AiMessageModel.metadata_json.contains(inv.id),
+            )
+        )
+    )
+    for am in ai_msgs:
+        try:
+            meta = json.loads(am.metadata_json or "{}")
+            if isinstance(meta, dict) and meta.get("generated_invoice", {}).get("id") == inv.id:
+                meta["generated_invoice"] = dto.model_dump(mode="json")
+                am.metadata_json = json.dumps(meta)
+        except Exception:
+            pass
+
+    await session.commit()
+    return dto
+
+
+async def _try_create_project_invoice_from_prompt(
+    session: AsyncSession,
+    ctx: UserDatabaseContext,
+    question: str,
+) -> BriefingChatResponse | None:
+    """Create a real PostgreSQL draft invoice for a matching project and return
+    a branded PDF card asking whether to issue & share it with the client."""
+    q = question.lower()
+    if ctx.actor.role is UserRole.CUSTOMER or not _is_invoice_creation_prompt(q):
+        return None
+
+    if not ctx.projects:
+        return BriefingChatResponse(
+            reply=(
+                "You don't have any active projects yet. Create a project with a client first, "
+                "and I'll generate a branded PDF invoice for it right away."
+            )
+        )
+
+    # Match project by title, event_type, client_name, or location
+    matched = _match_specific_projects(ctx, q)
+    if not matched:
+        for p in ctx.projects:
+            if (p.title and p.title.lower() in q) or (p.event_type and p.event_type.lower() in q):
+                matched.append(p)
+    if not matched and len(ctx.projects) == 1:
+        matched = [ctx.projects[0]]
+
+    if not matched:
+        names = ", ".join(f"**{p.title}**" for p in ctx.projects[:6])
+        return BriefingChatResponse(
+            reply=(
+                f"Which project would you like me to generate an invoice for? "
+                f"Your active projects are: {names}."
+            )
+        )
+
+    proj = matched[0]
+    if not proj.customer_id:
+        return BriefingChatResponse(
+            reply=(
+                f"I found **{proj.title}**, but no client is assigned to it yet. "
+                "Please assign a client to the project first, then ask me to generate the invoice."
+            ),
+            suggested_links=[
+                BriefingActionItemResponse(
+                    kind="task",
+                    title=f"Open {proj.title}",
+                    subtitle="Assign a client to generate an invoice",
+                    project_id=proj.id,
+                    project_title=proj.title,
+                    url=_project_url(ctx.actor, proj.id),
+                    priority="normal",
+                )
+            ],
+        )
+
+    amount_minor = _extract_amount_minor(question) or proj.price_minor
+    if not amount_minor or amount_minor <= 0:
+        return BriefingChatResponse(
+            reply=(
+                f"I found **{proj.title}** (client: **{proj.customer_name or 'Client'}**), "
+                "but there is no package fee set on it yet. Tell me the amount to bill "
+                f"(for example: *\"Generate a £650 invoice for {proj.title}\"*) and I'll create the branded PDF right away."
+            )
+        )
+
+    now = datetime.now(timezone.utc)
+    due_at = now + timedelta(days=14)
+    currency = (proj.currency or "GBP").upper()
+    inv_id = str(uuid4())
+    deliverable_note = (
+        f" ({proj.total_assets} media files)" if proj.total_assets > 0 else ""
+    )
+    line_desc = f"{proj.title} — {proj.event_type or 'Photography & Video Coverage'}{deliverable_note}"
+    notes = (
+        f"Thank you for choosing {ctx.studio.studio_name if (ctx.studio and ctx.studio.studio_name) else (ctx.actor.full_name or 'our studio')}. "
+        "Full high-resolution gallery delivery unlocks automatically once payment is confirmed."
+    )
+
+    inv_row = InvoiceModel(
+        id=inv_id,
+        number=None,
+        project_id=proj.id,
+        customer_id=proj.customer_id,
+        issued_by_id=str(ctx.actor.id),
+        currency=currency,
+        status="draft",
+        due_at=due_at,
+        issued_at=None,
+        voided_at=None,
+        notes=notes,
+        created_at=now,
+    )
+    li_row = InvoiceLineItemModel(
+        id=str(uuid4()),
+        invoice_id=inv_id,
+        description=line_desc[:500],
+        quantity=1,
+        unit_amount_minor=amount_minor,
+        position=0,
+    )
+    session.add(inv_row)
+    session.add(li_row)
+    await session.commit()
+
+    client_name = proj.customer_name or "Client"
+    client_email = proj.customer_email or ""
+    dto = _build_generated_invoice_dto(
+        inv_row,
+        [li_row],
+        project_title=proj.title,
+        client_name=client_name,
+        client_email=client_email,
+    )
+
+    studio_label = (
+        ctx.studio.studio_name
+        if (ctx.studio and ctx.studio.studio_name)
+        else (ctx.actor.full_name or "your studio")
+    )
+    email_part = f" ({client_email})" if client_email else ""
+    reply = (
+        f"I've created a branded PDF draft invoice for **{proj.title}** with **{studio_label}**'s logo and studio details:\n\n"
+        f"- **Client:** {client_name}{email_part}\n"
+        f"- **Line item:** {line_desc}\n"
+        f"- **Amount:** {_fmt_money(amount_minor, currency)}\n"
+        f"- **Due date:** {_fmt_date(due_at)}\n\n"
+        f"You can preview or download the professional PDF below. **Would you like to issue and share this invoice with {client_name}{email_part} now?** "
+        "Click **Yes, Share with Client** below or just reply **\"Yes, share it\"**."
+    )
+    return BriefingChatResponse(
+        reply=reply,
+        generated_invoice=dto,
+        suggested_links=[
+            BriefingActionItemResponse(
+                kind="invoice",
+                title=f"Manage Payments — {proj.title}",
+                subtitle=f"Draft invoice {_fmt_money(amount_minor, currency)}",
+                project_id=proj.id,
+                project_title=proj.title,
+                url=_project_url(ctx.actor, proj.id),
+                priority="normal",
+            )
+        ],
+    )
+
+
 async def answer_user_question(
     session: AsyncSession,
     actor: User,
     question: str,
     *,
     logistics_builder: Callable[[ProjectModel, str], Awaitable[Any]] | None = None,
+    history: list[dict[str, str]] | None = None,
+    pending_draft_invoice_id: str | None = None,
+    issue_use_case: Any | None = None,
 ) -> BriefingChatResponse:
     """Answer any natural-language question strictly from `actor`'s own PostgreSQL records."""
     ctx = await load_user_database_context(session, actor, logistics_builder=logistics_builder)
@@ -1228,8 +1606,53 @@ async def answer_user_question(
             for p in projs[:limit]
         ]
 
-    # Try Claude Agent first (strictly grounded on `ctx` & locked to project scope)
-    llm_text = await _try_llm_reply(ctx, question)
+    # Action 1: If there is a pending draft invoice in this chat and creator confirms sharing it
+    if (
+        not is_cust
+        and pending_draft_invoice_id
+        and _is_share_confirmation_prompt(q)
+    ):
+        try:
+            shared = await share_invoice_with_client(
+                session,
+                actor,
+                pending_draft_invoice_id,
+                issue_use_case=issue_use_case,
+            )
+            return BriefingChatResponse(
+                reply=(
+                    f"Done! Invoice **{shared.number}** for **{shared.project}** "
+                    f"({_fmt_money(shared.total_minor, shared.currency)}) has been officially issued "
+                    f"and shared with **{shared.client}**"
+                    + (f" ({shared.client_email})" if shared.client_email else "")
+                    + ". They can view, download the PDF, and pay it directly in their Client Portal, "
+                    "and I've also sent them a notification in your project messages."
+                ),
+                generated_invoice=shared,
+                suggested_links=[
+                    BriefingActionItemResponse(
+                        kind="invoice",
+                        title=f"Open {shared.project}",
+                        subtitle=f"Issued {shared.number}",
+                        project_id=shared.project_id or "",
+                        project_title=shared.project,
+                        url=_project_url(actor, shared.project_id) if shared.project_id else "/billing",
+                        priority="normal",
+                    )
+                ],
+            )
+        except Exception as exc:
+            return BriefingChatResponse(
+                reply=f"I couldn't share that invoice yet: {exc}"
+            )
+
+    # Action 2: Creator asks to generate/create a real branded PDF invoice for a project
+    created_invoice_resp = await _try_create_project_invoice_from_prompt(session, ctx, question)
+    if created_invoice_resp is not None:
+        return created_invoice_resp
+
+    # Try Claude Agent first (strictly grounded on `ctx`, multi-turn history & project scope)
+    llm_text = await _try_llm_reply(ctx, question, history=history)
     if llm_text:
         is_refusal = "dedicated studio and project ai assistant" in llm_text.lower()
         matched = [] if is_refusal else (_match_specific_projects(ctx, q) or ctx.projects[:3])
