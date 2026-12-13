@@ -46,6 +46,10 @@ from app.infrastructure.models.collaboration import (
     ProjectSettingsModel,
     StudioTeamMemberModel,
 )
+from app.infrastructure.models.creator_studio import (
+    CreatorStudioModel,
+    PortfolioItemModel,
+)
 from app.infrastructure.models.enquiry import EnquiryModel
 from app.application.services.ai_assistant import (
     answer_user_question,
@@ -76,6 +80,8 @@ from app.api.schemas.collaboration import (
     CommunityCollaborationRespondRequest,
     CommunityCommentDto,
     CommunityCommentRequest,
+    CommunityCreatorPortfolioItemDto,
+    CommunityCreatorProfileResponse,
     CommunityFeedResponse,
     CommunityFollowerDto,
     CommunityFollowersResponse,
@@ -1676,6 +1682,52 @@ async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) 
         return ""
 
 
+async def _resolve_project_preview_urls(
+    project_ids: set[str],
+    session: AsyncSession,
+    storage: MediaStorage | None,
+    per_project_limit: int = 4,
+) -> dict[str, list[str]]:
+    """Dynamically presign up to N real project photo URLs for posts lacking stored media URLs."""
+    if not project_ids or storage is None:
+        return {}
+    rows = list(
+        await session.scalars(
+            select(AssetModel)
+            .where(
+                AssetModel.project_id.in_(project_ids),
+                AssetModel.kind.in_(["preview", "original"]),
+            )
+            .order_by(AssetModel.created_at.asc())
+        )
+    )
+    by_proj_hashes: dict[str, list[str]] = {}
+    for row in rows:
+        fname = (row.filename or "").lower()
+        if fname.endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".pdf")):
+            continue
+        bucket = by_proj_hashes.setdefault(row.project_id, [])
+        if row.content_hash not in bucket and len(bucket) < per_project_limit:
+            bucket.append(row.content_hash)
+
+    resolved: dict[str, list[str]] = {}
+    for proj_id, hashes in by_proj_hashes.items():
+        urls: list[str] = []
+        for h in hashes:
+            if len(h) < 4:
+                continue
+            key = f"assets/{h[:2]}/{h[2:4]}/{h}"
+            try:
+                url = await storage.presign_download(key=key, expires_in=14400)
+                if url:
+                    urls.append(url)
+            except Exception:
+                continue
+        if urls:
+            resolved[proj_id] = urls
+    return resolved
+
+
 async def _load_community_feed(
     session: AsyncSession, storage: MediaStorage | None = None
 ) -> CommunityFeedResponse:
@@ -1729,12 +1781,23 @@ async def _load_community_feed(
             )
         )
 
+    posts_needing_media = {
+        p.project_id
+        for p in post_rows
+        if p.project_id and (not p.media_urls_json or p.media_urls_json.strip() in ("[]", ""))
+    }
+    project_media_map = await _resolve_project_preview_urls(
+        posts_needing_media, session, storage, per_project_limit=4
+    )
+
     posts = []
     for p in post_rows:
         try:
             media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
         except json.JSONDecodeError:
             media_urls = []
+        if not media_urls and p.project_id in project_media_map:
+            media_urls = project_media_map[p.project_id]
         posts.append(
             CommunityPostDto(
                 id=p.id,
@@ -1829,6 +1892,334 @@ async def get_community_followers(
         followers=feed.followers,
         followers_count=feed.followers_count,
     )
+
+
+async def _load_community_creator_profile(
+    creator_id: str,
+    actor: CurrentActiveUserDep,
+    session: AsyncSession,
+    storage: MediaStorage | None = None,
+) -> CommunityCreatorProfileResponse:
+    user_row = await session.get(UserModel, creator_id)
+    studio_row = await session.get(CreatorStudioModel, creator_id)
+    post_rows = list(
+        await session.scalars(
+            select(CommunityPostModel)
+            .where(CommunityPostModel.creator_id == creator_id)
+            .order_by(CommunityPostModel.created_at.desc())
+        )
+    )
+
+    if user_row is None and studio_row is None and not post_rows:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Creator profile not found.",
+        )
+
+    post_ids = [p.id for p in post_rows]
+    comment_rows: list[CommunityCommentModel] = []
+    if post_ids:
+        comment_rows = list(
+            await session.scalars(
+                select(CommunityCommentModel)
+                .where(CommunityCommentModel.post_id.in_(post_ids))
+                .order_by(CommunityCommentModel.created_at.asc())
+            )
+        )
+    comments_by_post: dict[str, list[CommunityCommentDto]] = {}
+    for cm in comment_rows:
+        comments_by_post.setdefault(cm.post_id, []).append(
+            CommunityCommentDto(
+                id=cm.id,
+                author_name=cm.author_name,
+                author_role="client" if cm.author_role == "client" else "creator",
+                author_avatar=cm.author_avatar,
+                text=cm.text,
+                created_at=cm.created_at_label,
+            )
+        )
+
+    live_avatar = ""
+    if user_row is not None and user_row.avatar_key:
+        live_avatar = await _resolve_avatar(user_row.avatar_key, storage)
+    if not live_avatar and post_rows:
+        live_avatar = post_rows[0].creator_avatar or ""
+
+    posts_needing_media = {
+        p.project_id
+        for p in post_rows
+        if p.project_id and (not p.media_urls_json or p.media_urls_json.strip() in ("[]", ""))
+    }
+    project_media_map = await _resolve_project_preview_urls(
+        posts_needing_media, session, storage, per_project_limit=6
+    )
+
+    posts: list[CommunityPostDto] = []
+    for p in post_rows:
+        try:
+            media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
+        except json.JSONDecodeError:
+            media_urls = []
+        if not media_urls and p.project_id in project_media_map:
+            media_urls = project_media_map[p.project_id]
+        posts.append(
+            CommunityPostDto(
+                id=p.id,
+                project_id=p.project_id,
+                project_title=p.project_title,
+                project_type=p.project_type,
+                client_name=p.client_name,
+                location=p.location,
+                venue_distance_km=p.venue_distance_km,
+                completed_date=p.completed_date,
+                deliverables_summary=p.deliverables_summary,
+                creator_id=p.creator_id,
+                creator_name=p.creator_name,
+                creator_handle=p.creator_handle,
+                creator_specialization=p.creator_specialization,
+                creator_avatar=live_avatar or p.creator_avatar,
+                caption=p.caption,
+                media_urls=media_urls,
+                likes_count=p.likes_count,
+                liked_by_me=p.liked_by_me,
+                comments=comments_by_post.get(p.id, []),
+                created_at=p.created_at_label,
+            )
+        )
+
+    portfolio_rows = list(
+        await session.scalars(
+            select(PortfolioItemModel)
+            .where(PortfolioItemModel.creator_id == creator_id)
+            .order_by(
+                PortfolioItemModel.featured.desc(),
+                PortfolioItemModel.sort_order.asc(),
+                PortfolioItemModel.created_at.desc(),
+            )
+        )
+    )
+    portfolio_items = [
+        CommunityCreatorPortfolioItemDto(
+            id=item.id,
+            title=item.title,
+            subtitle=item.subtitle or "",
+            category=item.category or "",
+            media_type=item.media_type or "photo",
+            media_url=item.media_url or "",
+            description=item.description or "",
+            client_name=item.client_name or "",
+            location=item.location or "",
+            shoot_year=item.shoot_year or "",
+            featured=bool(item.featured),
+            gallery_images=list(item.gallery_images or []),
+        )
+        for item in portfolio_rows
+    ]
+
+    follower_rows = list(
+        await session.scalars(
+            select(CommunityFollowerModel)
+            .where(CommunityFollowerModel.creator_id == creator_id)
+            .order_by(CommunityFollowerModel.created_at.desc())
+        )
+    )
+    followers = [
+        CommunityFollowerDto(
+            id=f.id,
+            name=f.name,
+            handle=f.handle,
+            role="client" if f.role == "client" else "creator",
+            specialization=f.specialization,
+            avatar=f.avatar,
+            followed_at=f.followed_at,
+            auto_followed_via_like=f.auto_followed_via_like,
+        )
+        for f in follower_rows
+    ]
+
+    auto_follow_rows = list(
+        await session.scalars(
+            select(CommunityAutoFollowModel).where(
+                CommunityAutoFollowModel.target_creator_id == creator_id
+            )
+        )
+    )
+    followed_by_me = any(af.follower_user_id == str(actor.id) for af in auto_follow_rows)
+    followers_count = max(len(followers), len({af.follower_user_id for af in auto_follow_rows}))
+
+    completed_projects_count = await session.scalar(
+        select(func.count(ProjectModel.id)).where(
+            ProjectModel.creator_id == creator_id,
+            ProjectModel.stage.in_(["delivered", "closed"]),
+        )
+    )
+    completed_jobs_count = max(int(completed_projects_count or 0), len(posts))
+
+    # Build deduplicated live photo gallery from studio cover, posts, and portfolio items.
+    photos: list[str] = []
+    seen_photos: set[str] = set()
+
+    def _add_photo(url: str | None) -> None:
+        cleaned = (url or "").strip()
+        if cleaned and cleaned not in seen_photos:
+            seen_photos.add(cleaned)
+            photos.append(cleaned)
+
+    for p in posts:
+        for url in p.media_urls:
+            _add_photo(url)
+    for item in portfolio_items:
+        _add_photo(item.media_url)
+        for img in item.gallery_images:
+            _add_photo(img)
+
+    cover_url = ""
+    if studio_row is not None and studio_row.cover_url:
+        cover_url = studio_row.cover_url
+    elif portfolio_items and portfolio_items[0].media_url:
+        cover_url = portfolio_items[0].media_url
+    elif photos:
+        cover_url = photos[0]
+
+    display_name = ""
+    if user_row is not None:
+        display_name = f"{user_row.first_name or ''} {user_row.last_name or ''}".strip() or user_row.email
+    if not display_name and studio_row is not None and studio_row.studio_name:
+        display_name = studio_row.studio_name
+    if not display_name and post_rows:
+        display_name = post_rows[0].creator_name
+
+    studio_name = (studio_row.studio_name if studio_row else "") or display_name
+    handle = (
+        post_rows[0].creator_handle
+        if post_rows and post_rows[0].creator_handle
+        else f"@{(studio_row.slug if studio_row and studio_row.slug else display_name.lower().replace(' ', ''))}"
+    )
+
+    city = (studio_row.city if studio_row else "") or ""
+    country = (studio_row.country if studio_row else "") or ""
+    location = ", ".join(part for part in (city, country) if part)
+    if not location and post_rows:
+        location = post_rows[0].location or ""
+
+    specialization = (
+        (studio_row.specialization if studio_row else "")
+        or (post_rows[0].creator_specialization if post_rows else "")
+        or "Cabmora Creator"
+    )
+
+    joined_at = ""
+    if user_row is not None and user_row.created_at:
+        joined_at = f"Joined {user_row.created_at.strftime('%B %Y')}"
+
+    return CommunityCreatorProfileResponse(
+        creator_id=creator_id,
+        name=display_name,
+        studio_name=studio_name,
+        slug=(studio_row.slug if studio_row else "") or "",
+        handle=handle,
+        avatar_url=live_avatar,
+        cover_url=cover_url,
+        specialization=specialization,
+        categories=list(studio_row.categories or []) if studio_row else [],
+        bio=(studio_row.bio if studio_row else "") or "",
+        city=city,
+        country=country,
+        location=location,
+        experience_years=int(studio_row.experience_years or 0) if studio_row else 0,
+        team_size=(studio_row.team_size if studio_row else "") or "",
+        currency=(studio_row.currency if studio_row else "") or "GBP (£)",
+        day_rate=int(studio_row.day_rate or 0) if studio_row else 0,
+        socials=dict(studio_row.socials or {}) if studio_row else {},
+        is_published=bool(studio_row.is_published) if studio_row else False,
+        is_verified=True,
+        joined_at=joined_at,
+        followers_count=followers_count,
+        completed_jobs_count=completed_jobs_count,
+        posts_count=len(posts),
+        total_likes=sum(p.likes_count for p in posts),
+        followed_by_me=followed_by_me,
+        is_own_profile=(str(actor.id) == creator_id),
+        posts=posts,
+        portfolio_items=portfolio_items,
+        photos=photos,
+        followers=followers,
+    )
+
+
+@router.get(
+    "/community/creators/{creator_id}",
+    response_model=CommunityCreatorProfileResponse,
+)
+async def get_community_creator_profile(
+    creator_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
+) -> CommunityCreatorProfileResponse:
+    """Return full live Facebook-style profile for a creator who posted in Community."""
+    return await _load_community_creator_profile(creator_id, actor, session, storage)
+
+
+@router.post(
+    "/community/creators/{creator_id}/follow",
+    response_model=CommunityCreatorProfileResponse,
+)
+async def toggle_follow_community_creator(
+    creator_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
+) -> CommunityCreatorProfileResponse:
+    """Toggle follow/unfollow for a creator in Community and return their updated profile."""
+    if str(actor.id) != creator_id:
+        existing_edge = await session.scalar(
+            select(CommunityAutoFollowModel).where(
+                CommunityAutoFollowModel.follower_user_id == str(actor.id),
+                CommunityAutoFollowModel.target_creator_id == creator_id,
+            )
+        )
+        actor_name = actor.full_name or actor.email
+        actor_handle = f"@{(actor.first_name or 'member').lower()}"
+        if existing_edge is not None:
+            await session.delete(existing_edge)
+            await session.execute(
+                delete(CommunityFollowerModel).where(
+                    CommunityFollowerModel.creator_id == creator_id,
+                    CommunityFollowerModel.name == actor_name,
+                )
+            )
+        else:
+            now = datetime.now(timezone.utc)
+            session.add(
+                CommunityAutoFollowModel(
+                    id=f"af-{uuid4().hex[:10]}",
+                    follower_user_id=str(actor.id),
+                    target_creator_id=creator_id,
+                    created_at=now,
+                )
+            )
+            avatar_url = await _resolve_avatar(actor.avatar_key, storage)
+            session.add(
+                CommunityFollowerModel(
+                    id=f"fol-{uuid4().hex[:10]}",
+                    creator_id=creator_id,
+                    name=actor_name,
+                    handle=actor_handle,
+                    role="client" if actor.role is UserRole.CUSTOMER else "creator",
+                    specialization=(
+                        "Cabmora Client"
+                        if actor.role is UserRole.CUSTOMER
+                        else "Cabmora Creator"
+                    ),
+                    avatar=avatar_url,
+                    followed_at="Just now",
+                    auto_followed_via_like=False,
+                    created_at=now,
+                )
+            )
+        await session.commit()
+    return await _load_community_creator_profile(creator_id, actor, session, storage)
 
 
 @router.post(

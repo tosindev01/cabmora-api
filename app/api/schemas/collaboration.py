@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -344,6 +344,55 @@ class CommunityFeedResponse(BaseModel):
     followers_count: int
     collaborations: list[CommunityCollaborationRequestDto]
     auto_followed_creator_ids: list[str] = Field(default_factory=list)
+
+
+class CommunityCreatorPortfolioItemDto(BaseModel):
+    id: str
+    title: str
+    subtitle: str = ""
+    category: str = ""
+    media_type: str = "photo"
+    media_url: str = ""
+    description: str = ""
+    client_name: str = ""
+    location: str = ""
+    shoot_year: str = ""
+    featured: bool = False
+    gallery_images: list[str] = Field(default_factory=list)
+
+
+class CommunityCreatorProfileResponse(BaseModel):
+    creator_id: str
+    name: str
+    studio_name: str = ""
+    slug: str = ""
+    handle: str
+    avatar_url: str = ""
+    cover_url: str = ""
+    specialization: str = ""
+    categories: list[str] = Field(default_factory=list)
+    bio: str = ""
+    city: str = ""
+    country: str = ""
+    location: str = ""
+    experience_years: int = 0
+    team_size: str = ""
+    currency: str = "GBP (£)"
+    day_rate: int = 0
+    socials: dict[str, Any] = Field(default_factory=dict)
+    is_published: bool = False
+    is_verified: bool = True
+    joined_at: str = ""
+    followers_count: int = 0
+    completed_jobs_count: int = 0
+    posts_count: int = 0
+    total_likes: int = 0
+    followed_by_me: bool = False
+    is_own_profile: bool = False
+    posts: list[CommunityPostDto] = Field(default_factory=list)
+    portfolio_items: list[CommunityCreatorPortfolioItemDto] = Field(default_factory=list)
+    photos: list[str] = Field(default_factory=list)
+    followers: list[CommunityFollowerDto] = Field(default_factory=list)
 
 
 class CreatorBriefingResponse(BaseModel):
