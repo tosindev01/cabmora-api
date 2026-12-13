@@ -1677,6 +1677,8 @@ async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) 
     if not avatar_key or storage is None:
         return ""
     try:
+        if await storage.exists(key=avatar_key) is None:
+            return ""
         return await storage.presign_download(key=avatar_key, expires_in=14400)
     except Exception:
         return ""
@@ -1688,7 +1690,7 @@ async def _resolve_project_preview_urls(
     storage: MediaStorage | None,
     per_project_limit: int = 4,
 ) -> dict[str, list[str]]:
-    """Dynamically presign up to N real project photo URLs for posts lacking stored media URLs."""
+    """Dynamically presign up to N existing project photo URLs for posts lacking stored media URLs."""
     if not project_ids or storage is None:
         return {}
     rows = list(
@@ -1707,20 +1709,24 @@ async def _resolve_project_preview_urls(
         if fname.endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".pdf")):
             continue
         bucket = by_proj_hashes.setdefault(row.project_id, [])
-        if row.content_hash not in bucket and len(bucket) < per_project_limit:
+        if row.content_hash not in bucket:
             bucket.append(row.content_hash)
 
     resolved: dict[str, list[str]] = {}
     for proj_id, hashes in by_proj_hashes.items():
         urls: list[str] = []
         for h in hashes:
+            if len(bucket_urls := urls) >= per_project_limit:
+                break
             if len(h) < 4:
                 continue
             key = f"assets/{h[:2]}/{h[2:4]}/{h}"
             try:
+                if await storage.exists(key=key) is None:
+                    continue
                 url = await storage.presign_download(key=key, expires_in=14400)
                 if url:
-                    urls.append(url)
+                    bucket_urls.append(url)
             except Exception:
                 continue
         if urls:
@@ -1758,12 +1764,14 @@ async def _load_community_feed(
     # Refresh live user avatars from UserModel + storage so profile avatar updates sync in real time.
     creator_ids = {p.creator_id for p in post_rows if p.creator_id}
     live_avatars: dict[str, str] = {}
-    if creator_ids and storage is not None:
+    known_user_ids: set[str] = set()
+    if creator_ids:
         user_rows = list(
             await session.scalars(select(UserModel).where(UserModel.id.in_(creator_ids)))
         )
         for u in user_rows:
-            if u.avatar_key:
+            known_user_ids.add(u.id)
+            if u.avatar_key and storage is not None:
                 url = await _resolve_avatar(u.avatar_key, storage)
                 if url:
                     live_avatars[u.id] = url
@@ -1813,7 +1821,11 @@ async def _load_community_feed(
                 creator_name=p.creator_name,
                 creator_handle=p.creator_handle,
                 creator_specialization=p.creator_specialization,
-                creator_avatar=live_avatars.get(p.creator_id, p.creator_avatar),
+                creator_avatar=(
+                    live_avatars.get(p.creator_id, "")
+                    if p.creator_id in known_user_ids
+                    else p.creator_avatar
+                ),
                 caption=p.caption,
                 media_urls=media_urls,
                 likes_count=p.likes_count,
@@ -1942,7 +1954,7 @@ async def _load_community_creator_profile(
     live_avatar = ""
     if user_row is not None and user_row.avatar_key:
         live_avatar = await _resolve_avatar(user_row.avatar_key, storage)
-    if not live_avatar and post_rows:
+    elif user_row is None and post_rows:
         live_avatar = post_rows[0].creator_avatar or ""
 
     posts_needing_media = {
@@ -1977,7 +1989,7 @@ async def _load_community_creator_profile(
                 creator_name=p.creator_name,
                 creator_handle=p.creator_handle,
                 creator_specialization=p.creator_specialization,
-                creator_avatar=live_avatar or p.creator_avatar,
+                creator_avatar=live_avatar,
                 caption=p.caption,
                 media_urls=media_urls,
                 likes_count=p.likes_count,
