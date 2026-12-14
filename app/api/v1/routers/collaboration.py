@@ -18,6 +18,7 @@ from app.api.deps import (
     get_create_project_task,
     get_creator_briefing,
     get_delete_project_task,
+    get_email_sender,
     get_list_my_calls,
     get_list_project_calls,
     get_list_project_tasks,
@@ -1661,6 +1662,36 @@ async def send_direct_message(
                 # Never block or fail the customer's sent message if AI reply fails
                 await session.rollback()
 
+    # Notify the other party by email via the active EmailSender (Mailtrap)
+    try:
+        base_url = get_settings().public_base_url.rstrip("/")
+        if sender_role == "customer":
+            if proj is not None and proj.creator_id:
+                creator_row = await session.get(UserModel, proj.creator_id)
+                if creator_row and creator_row.email:
+                    await get_email_sender().send_project_message(
+                        to=creator_row.email,
+                        recipient_first_name=creator_row.first_name or "there",
+                        from_name=msg.sender_name,
+                        project_title=msg.project_title or "Project",
+                        body=msg.body,
+                        url=f"{base_url}/messages?project={project_id}",
+                        about_a_photograph=False,
+                    )
+        else:
+            if customer_email:
+                await get_email_sender().send_project_message(
+                    to=customer_email,
+                    recipient_first_name=(customer_name.split()[0] if customer_name else "there"),
+                    from_name=msg.sender_name,
+                    project_title=msg.project_title or "Project",
+                    body=msg.body,
+                    url=f"{base_url}/client/messages",
+                    about_a_photograph=False,
+                )
+    except Exception:
+        pass
+
     return DirectMessageItemDto(
         id=msg.id,
         project_id=msg.project_id,
@@ -2624,6 +2655,14 @@ async def add_creator_team_member(
     await session.commit()
     base_url = get_settings().public_base_url.rstrip("/")
     invite_url = f"{base_url}/accept-invite?token={uuid4().hex}"
+    try:
+        await get_email_sender().send_invite(
+            to=row.email,
+            first_name=fn or "Team Member",
+            invite_url=invite_url,
+        )
+    except Exception:
+        pass
     return StudioTeamMemberCreateResponse(member=_team_row_to_dto(row), invite_url=invite_url)
 
 
@@ -2999,6 +3038,27 @@ async def send_gallery_to_client(
     )
     session.add(dm)
     await session.commit()
+
+    # Deliver live gallery-ready email to the client via the active EmailSender (Mailtrap)
+    if customer_email:
+        try:
+            total_assets_count = await session.scalar(
+                select(func.count(AssetModel.id)).where(
+                    AssetModel.project_id == str(project_id),
+                    AssetModel.kind == "original",
+                )
+            )
+            await get_email_sender().send_gallery_ready(
+                to=customer_email,
+                first_name=(customer_name.split()[0] if customer_name else "there"),
+                project_title=proj.title,
+                photo_count=max(released_count, int(total_assets_count or 0)),
+                gallery_url=share_url,
+                note=body.message.strip() or None,
+                hands_over_originals=(proj.watermark_policy == "never"),
+            )
+        except Exception:
+            pass
 
     return SendGalleryToClientResponse(
         share_id=str(issued.share.id),

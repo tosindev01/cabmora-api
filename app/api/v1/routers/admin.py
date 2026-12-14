@@ -1,7 +1,9 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, EmailStr
 
 from app.api.deps import (
     CurrentAdminDep,
@@ -332,3 +334,66 @@ async def set_user_groups(
             actor=admin, user_id=user_id, group_ids=set(body.group_ids)
         )
     )
+
+
+class TestEmailRequest(BaseModel):
+    to: EmailStr
+
+
+@router.post("/email/test")
+async def send_test_email(
+    body: TestEmailRequest,
+    _admin: CurrentAdminDep,
+) -> dict:
+    """Verify live Mailtrap delivery directly from the API and report exact status."""
+    settings = get_settings()
+    token = (settings.mailtrap_api_token or "").strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "MAILTRAP_API_TOKEN is not set. Add MAILTRAP_API_TOKEN to Railway "
+                "or .env to activate live Mailtrap email delivery."
+            ),
+        )
+    payload = {
+        "from": {
+            "email": settings.mailtrap_sender,
+            "name": settings.mailtrap_sender_name,
+        },
+        "to": [{"email": str(body.to)}],
+        "reply_to": {"email": settings.support_email},
+        "subject": "Cabmora Email Service — Active & Verified",
+        "text": (
+            "Your Cabmora Mailtrap transactional email service is live and delivering "
+            "invites, booking confirmations, galleries, invoices, and message notifications."
+        ),
+        "category": "email_test",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                "https://send.api.mailtrap.io/api/send",
+                json=payload,
+                headers={
+                    "Api-Token": token,
+                    "Content-Type": "application/json",
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not reach Mailtrap API: {exc}",
+        ) from exc
+
+    if resp.status_code >= 400:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Mailtrap returned HTTP {resp.status_code}: {resp.text[:300]}",
+        )
+    return {
+        "sent": True,
+        "backend": "mailtrap",
+        "from": settings.mailtrap_sender,
+        "to": str(body.to),
+    }

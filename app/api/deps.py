@@ -317,9 +317,10 @@ def get_email_sender() -> EmailSender:
     `mailtrap` and no token, so an unreachable branch here is not possible.
     """
     settings = get_settings()
-    if settings.email_backend == "mailtrap":
+    token = (settings.mailtrap_api_token or "").strip()
+    if settings.email_backend == "mailtrap" or token:
         return MailtrapEmailSender(
-            api_token=settings.mailtrap_api_token or "",
+            api_token=token,
             sender_email=settings.mailtrap_sender,
             sender_name=settings.mailtrap_sender_name,
             support_email=settings.support_email,

@@ -258,6 +258,11 @@ class Settings(BaseSettings):
         ):
             self.media_backend = "r2"
 
+        # Auto-activate Mailtrap whenever an API token is configured so setting
+        # MAILTRAP_API_TOKEN in Railway or .env enables live email delivery immediately.
+        if (self.mailtrap_api_token or "").strip():
+            self.email_backend = "mailtrap"
+
         if self.environment == "local":
             # The one check that belongs on *this* side of the early return.
             # The gateway is chosen by whether keys are present, not by the
