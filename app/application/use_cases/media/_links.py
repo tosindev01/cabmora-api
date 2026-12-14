@@ -168,9 +168,22 @@ class AssetLinker:
         elif client_may_see(project, original, settled=settled):
             # Whoever commissioned it sees the watermarked copy until the job
             # is paid for; after that the project's watermark policy hands
-            # them the file they actually paid for. No preview means no link,
-            # however released the work is.
-            source = original if project.hands_over_originals(settled=settled) else preview
+            # them the file they actually paid for. Videos do not produce a
+            # still preview rendition, so released videos fall back to the
+            # original stream rather than returning an empty URL.
+            if project.hands_over_originals(settled=settled):
+                source = original
+            elif preview is not None:
+                source = preview
+            else:
+                orig_blob = await self._media.get_object(original.content_hash)
+                fname_lower = (original.filename or "").lower()
+                is_video_asset = (
+                    (orig_blob is not None and (orig_blob.content_type or "").startswith("video/"))
+                    or fname_lower.endswith((".mp4", ".mov", ".webm", ".m4v", ".ogg"))
+                )
+                if is_video_asset:
+                    source = original
 
         if source is None:
             return NOTHING

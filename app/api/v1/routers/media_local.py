@@ -11,11 +11,42 @@ it. Requiring a cookie as well would make these routes behave unlike the thing
 they are imitating, and hide mistakes until production.
 """
 
+import mimetypes
+
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse
 
 from app.api.deps import MediaStorageDep
 from app.core.content_disposition import attachment
 from app.infrastructure.storage.local_media_storage import LocalMediaStorage
+
+
+def _sniff_media_type(key: str, path) -> str:
+    """Detect real MIME type so Safari/Chrome play <video> streams cleanly."""
+    guessed, _ = mimetypes.guess_type(key)
+    if guessed:
+        return guessed
+    try:
+        with path.open("rb") as f:
+            head = f.read(16)
+    except OSError:
+        return "application/octet-stream"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand == b"qt  ":
+            return "video/quicktime"
+        return "video/mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith(b"GIF8"):
+        return "image/gif"
+    return "application/octet-stream"
 
 router = APIRouter(prefix="/media", tags=["media"], include_in_schema=False)
 
@@ -72,11 +103,10 @@ async def get_object(
     if not disk.verify(payload=payload, expires_at=expires, signature=signature):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "That link has expired.")
 
-    data = disk.read_bytes(key=key)
-    if data is None:
+    path = disk._path(key)
+    if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such object.")
-    return Response(
-        content=data,
-        media_type="application/octet-stream",
-        headers={"Content-Disposition": attachment(filename)} if filename else None,
-    )
+    media_type = _sniff_media_type(filename or key, path)
+    headers = {"Content-Disposition": attachment(filename)} if filename else None
+    # FileResponse natively handles HTTP Range / 206 Partial Content required for <video> playback.
+    return FileResponse(path=path, media_type=media_type, headers=headers)

@@ -7,7 +7,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,6 +61,7 @@ from app.application.services.entitlements import (
     record_usage_event,
     require_feature,
     require_staff_seat_capacity,
+    resolve_entitlements,
 )
 from app.infrastructure.models.project import ProjectMemberModel, ProjectModel
 from app.infrastructure.models.user import UserModel
@@ -90,6 +91,7 @@ from app.api.schemas.collaboration import (
     CommunityFeedResponse,
     CommunityFollowerDto,
     CommunityFollowersResponse,
+    CommunityMediaUploadResponse,
     CommunityPostDto,
     CommunityShareCompletedJobRequest,
     CreatorBriefingResponse,
@@ -466,6 +468,7 @@ async def _load_live_pending_messages(
             select(DirectMessageModel)
             .where(
                 DirectMessageModel.sender_role == "customer",
+                DirectMessageModel.read_by_creator.is_(False),
                 DirectMessageModel.project_id.in_(project_ids),
             )
             .order_by(desc(DirectMessageModel.created_at))
@@ -474,7 +477,10 @@ async def _load_live_pending_messages(
     else:
         stmt = (
             select(DirectMessageModel)
-            .where(DirectMessageModel.sender_role == "customer")
+            .where(
+                DirectMessageModel.sender_role == "customer",
+                DirectMessageModel.read_by_creator.is_(False),
+            )
             .order_by(desc(DirectMessageModel.created_at))
             .limit(10)
         )
@@ -488,7 +494,7 @@ async def _load_live_pending_messages(
             project_id=row.project_id,
             project_title=row.project_title or "Project Conversation",
             preview=row.body[:200],
-            received_at=row.created_at.strftime("%b %d, %H:%M"),
+            received_at=_format_relative_time(row.created_at),
             unread=not row.read_by_creator,
             category="Client Message",
         )
@@ -1690,6 +1696,36 @@ async def mark_thread_read(
 # ── Community Endpoints (Persisted in Postgres) ─────────────────────────────
 
 
+def _format_relative_time(dt: datetime | None, fallback: str = "Just now") -> str:
+    """Compute an accurate live relative timestamp from a UTC datetime."""
+    if dt is None:
+        return fallback
+    ts = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    delta_secs = max(0, int((now - ts).total_seconds()))
+    if delta_secs < 45:
+        return "Just now"
+    mins = delta_secs // 60
+    if mins < 60:
+        return "1 minute ago" if mins == 1 else f"{mins} minutes ago"
+    hours = mins // 60
+    if hours < 24:
+        return "1 hour ago" if hours == 1 else f"{hours} hours ago"
+    days = (now.date() - ts.date()).days
+    if days <= 1:
+        return "Yesterday"
+    if days < 7:
+        return f"{days} days ago"
+    return ts.strftime("%-d %b %Y")
+
+
+def _to_iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    ts = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return ts.isoformat()
+
+
 async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) -> str:
     if not avatar_key or storage is None:
         return ""
@@ -1701,13 +1737,41 @@ async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) 
         return ""
 
 
+async def _resolve_stored_media_urls(
+    raw_urls: list[str],
+    storage: MediaStorage | None,
+) -> list[str]:
+    """Re-presign persistent `storage://...` media refs so community photos/videos never expire."""
+    resolved: list[str] = []
+    for raw in raw_urls:
+        item = (raw or "").strip()
+        if not item:
+            continue
+        if item.startswith("storage://"):
+            key_with_frag = item[len("storage://") :]
+            key, _, frag = key_with_frag.partition("#")
+            if storage is None or not key:
+                continue
+            try:
+                if await storage.exists(key=key) is None:
+                    continue
+                url = await storage.presign_download(key=key, expires_in=14400)
+                if url:
+                    resolved.append(f"{url}#{frag}" if frag else url)
+            except Exception:
+                continue
+        else:
+            resolved.append(item)
+    return resolved
+
+
 async def _resolve_project_preview_urls(
     project_ids: set[str],
     session: AsyncSession,
     storage: MediaStorage | None,
     per_project_limit: int = 4,
 ) -> dict[str, list[str]]:
-    """Dynamically presign up to N existing project photo URLs for posts lacking stored media URLs."""
+    """Dynamically presign up to N existing project photo & video URLs for posts lacking stored media."""
     if not project_ids or storage is None:
         return {}
     rows = list(
@@ -1720,20 +1784,25 @@ async def _resolve_project_preview_urls(
             .order_by(AssetModel.created_at.asc())
         )
     )
-    by_proj_hashes: dict[str, list[str]] = {}
+    by_proj_items: dict[str, list[tuple[str, str]]] = {}
+    seen_hashes: dict[str, set[str]] = {}
     for row in rows:
         fname = (row.filename or "").lower()
-        if fname.endswith((".mp4", ".mov", ".avi", ".mkv", ".webm", ".pdf")):
+        if fname.endswith((".pdf", ".zip", ".rar", ".doc", ".docx", ".txt")):
             continue
-        bucket = by_proj_hashes.setdefault(row.project_id, [])
-        if row.content_hash not in bucket:
-            bucket.append(row.content_hash)
+        seen = seen_hashes.setdefault(row.project_id, set())
+        if row.content_hash not in seen:
+            seen.add(row.content_hash)
+            ext = ""
+            if "." in fname:
+                ext = "." + fname.rsplit(".", 1)[-1]
+            by_proj_items.setdefault(row.project_id, []).append((row.content_hash, ext))
 
     resolved: dict[str, list[str]] = {}
-    for proj_id, hashes in by_proj_hashes.items():
+    for proj_id, items in by_proj_items.items():
         urls: list[str] = []
-        for h in hashes:
-            if len(bucket_urls := urls) >= per_project_limit:
+        for h, ext in items:
+            if len(urls) >= per_project_limit:
                 break
             if len(h) < 4:
                 continue
@@ -1743,7 +1812,7 @@ async def _resolve_project_preview_urls(
                     continue
                 url = await storage.presign_download(key=key, expires_in=14400)
                 if url:
-                    bucket_urls.append(url)
+                    urls.append(f"{url}#ext={ext}" if ext else url)
             except Exception:
                 continue
         if urls:
@@ -1802,7 +1871,8 @@ async def _load_community_feed(
                 author_role="client" if cm.author_role == "client" else "creator",
                 author_avatar=cm.author_avatar,
                 text=cm.text,
-                created_at=cm.created_at_label,
+                created_at=_format_relative_time(cm.created_at, cm.created_at_label),
+                created_at_iso=_to_iso(cm.created_at),
             )
         )
 
@@ -1818,9 +1888,10 @@ async def _load_community_feed(
     posts = []
     for p in post_rows:
         try:
-            media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
+            raw_media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
         except json.JSONDecodeError:
-            media_urls = []
+            raw_media_urls = []
+        media_urls = await _resolve_stored_media_urls(raw_media_urls, storage)
         if not media_urls and p.project_id in project_media_map:
             media_urls = project_media_map[p.project_id]
         posts.append(
@@ -1848,7 +1919,8 @@ async def _load_community_feed(
                 likes_count=p.likes_count,
                 liked_by_me=p.liked_by_me,
                 comments=comments_by_post.get(p.id, []),
-                created_at=p.created_at_label,
+                created_at=_format_relative_time(p.created_at, p.created_at_label),
+                created_at_iso=_to_iso(p.created_at),
             )
         )
 
@@ -1860,7 +1932,8 @@ async def _load_community_feed(
             role="client" if f.role == "client" else "creator",
             specialization=f.specialization,
             avatar=f.avatar,
-            followed_at=f.followed_at,
+            followed_at=_format_relative_time(f.created_at, f.followed_at),
+            followed_at_iso=_to_iso(f.created_at),
             auto_followed_via_like=f.auto_followed_via_like,
         )
         for f in follower_rows
@@ -1888,7 +1961,7 @@ async def _load_community_feed(
                 else "pending"
             ),
             direction="outgoing" if c.direction == "outgoing" else "incoming",
-            created_at=c.created_at_label,
+            created_at=_format_relative_time(c.created_at, c.created_at_label),
         )
         for c in collab_rows
     ]
@@ -1964,7 +2037,8 @@ async def _load_community_creator_profile(
                 author_role="client" if cm.author_role == "client" else "creator",
                 author_avatar=cm.author_avatar,
                 text=cm.text,
-                created_at=cm.created_at_label,
+                created_at=_format_relative_time(cm.created_at, cm.created_at_label),
+                created_at_iso=_to_iso(cm.created_at),
             )
         )
 
@@ -1986,9 +2060,10 @@ async def _load_community_creator_profile(
     posts: list[CommunityPostDto] = []
     for p in post_rows:
         try:
-            media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
+            raw_media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
         except json.JSONDecodeError:
-            media_urls = []
+            raw_media_urls = []
+        media_urls = await _resolve_stored_media_urls(raw_media_urls, storage)
         if not media_urls and p.project_id in project_media_map:
             media_urls = project_media_map[p.project_id]
         posts.append(
@@ -2012,7 +2087,8 @@ async def _load_community_creator_profile(
                 likes_count=p.likes_count,
                 liked_by_me=p.liked_by_me,
                 comments=comments_by_post.get(p.id, []),
-                created_at=p.created_at_label,
+                created_at=_format_relative_time(p.created_at, p.created_at_label),
+                created_at_iso=_to_iso(p.created_at),
             )
         )
 
@@ -2060,7 +2136,8 @@ async def _load_community_creator_profile(
             role="client" if f.role == "client" else "creator",
             specialization=f.specialization,
             avatar=f.avatar,
-            followed_at=f.followed_at,
+            followed_at=_format_relative_time(f.created_at, f.followed_at),
+            followed_at_iso=_to_iso(f.created_at),
             auto_followed_via_like=f.auto_followed_via_like,
         )
         for f in follower_rows
@@ -2141,6 +2218,17 @@ async def _load_community_creator_profile(
     if user_row is not None and user_row.created_at:
         joined_at = f"Joined {user_row.created_at.strftime('%B %Y')}"
 
+    sub_plan_code = ""
+    sub_plan_name = ""
+    sub_status = ""
+    try:
+        ent = await resolve_entitlements(session, creator_id)
+        sub_plan_code = ent.plan.code
+        sub_plan_name = ent.plan.name
+        sub_status = ent.subscription.status
+    except Exception:
+        pass
+
     return CommunityCreatorProfileResponse(
         creator_id=creator_id,
         name=display_name,
@@ -2163,6 +2251,9 @@ async def _load_community_creator_profile(
         is_published=bool(studio_row.is_published) if studio_row else False,
         is_verified=True,
         joined_at=joined_at,
+        subscription_plan_code=sub_plan_code,
+        subscription_plan_name=sub_plan_name,
+        subscription_status=sub_status,
         followers_count=followers_count,
         completed_jobs_count=completed_jobs_count,
         posts_count=len(posts),
@@ -2173,6 +2264,54 @@ async def _load_community_creator_profile(
         portfolio_items=portfolio_items,
         photos=photos,
         followers=followers,
+    )
+
+
+@router.post(
+    "/community/media/upload",
+    response_model=CommunityMediaUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_community_media(
+    actor: CurrentActiveUserDep,
+    file: UploadFile = File(...),
+    storage: OptionalStorageDep = None,
+) -> CommunityMediaUploadResponse:
+    """Upload a photo or video directly for a Cabmora Community post (persisted in R2/local storage)."""
+    if storage is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Media storage is not configured.",
+        )
+    content_type = (file.content_type or "").lower()
+    fname = file.filename or "upload"
+    ext = f".{fname.rsplit('.', 1)[-1].lower()}" if "." in fname else ""
+    is_vid = content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".m4v", ".ogg"}
+    is_img = content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"}
+    if not (is_vid or is_img):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please upload an image (JPG, PNG, WEBP) or video (MP4, MOV, WEBM).",
+        )
+    data = await file.read()
+    if len(data) == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
+    if len(data) > 100 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Community media uploads are limited to 100 MB per file.",
+        )
+    safe_ext = ext if ext else (".mp4" if is_vid else ".jpg")
+    resolved_ct = content_type or ("video/mp4" if is_vid else "image/jpeg")
+    key = f"community/{actor.id}/{uuid4().hex}{safe_ext}"
+    await storage.write(key=key, data=data, content_type=resolved_ct)
+    preview_url = await storage.presign_download(key=key, expires_in=14400)
+    frag = f"#ext={safe_ext}"
+    return CommunityMediaUploadResponse(
+        storage_ref=f"storage://{key}{frag}",
+        preview_url=f"{preview_url}{frag}",
+        media_type="video" if is_vid else "image",
+        filename=fname,
     )
 
 

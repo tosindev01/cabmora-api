@@ -252,6 +252,7 @@ class CommunityCommentDto(BaseModel):
     author_avatar: str
     text: str
     created_at: str
+    created_at_iso: str | None = None
 
 
 class CommunityPostDto(BaseModel):
@@ -275,6 +276,14 @@ class CommunityPostDto(BaseModel):
     liked_by_me: bool
     comments: list[CommunityCommentDto] = Field(default_factory=list)
     created_at: str
+    created_at_iso: str | None = None
+
+
+class CommunityMediaUploadResponse(BaseModel):
+    storage_ref: str
+    preview_url: str
+    media_type: Literal["image", "video"]
+    filename: str
 
 
 class CommunityShareCompletedJobRequest(BaseModel):
@@ -301,6 +310,7 @@ class CommunityFollowerDto(BaseModel):
     specialization: str
     avatar: str
     followed_at: str
+    followed_at_iso: str | None = None
     auto_followed_via_like: bool = True
 
 
@@ -383,6 +393,9 @@ class CommunityCreatorProfileResponse(BaseModel):
     is_published: bool = False
     is_verified: bool = True
     joined_at: str = ""
+    subscription_plan_code: str = ""
+    subscription_plan_name: str = ""
+    subscription_status: str = ""
     followers_count: int = 0
     completed_jobs_count: int = 0
     posts_count: int = 0
