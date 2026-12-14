@@ -13,6 +13,9 @@ from app.api.deps import (
     get_update_creator_booking_status,
     get_update_my_creator_studio,
 )
+from app.application.services.entitlements import require_feature
+from app.infrastructure.database import get_session
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.schemas.creator_studio import (
     CreatorBookingCreateRequest,
     CreatorBookingResponse,
@@ -138,8 +141,13 @@ async def update_my_profile(
     body: CreatorStudioPayload,
     actor: CurrentActiveUserDep,
     storage: OptionalStorageDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
     use_case: Annotated[UpdateMyCreatorStudio, Depends(get_update_my_creator_studio)],
 ) -> CreatorStudioResponse:
+    if body.is_published:
+        await require_feature(
+            session, str(actor.id), "customisable_business_website", actor.role
+        )
     bundle = await use_case.execute(
         actor,
         StudioUpdateData(

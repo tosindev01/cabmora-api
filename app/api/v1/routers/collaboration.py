@@ -57,6 +57,11 @@ from app.application.services.ai_assistant import (
     load_user_database_context,
     share_invoice_with_client,
 )
+from app.application.services.entitlements import (
+    record_usage_event,
+    require_feature,
+    require_staff_seat_capacity,
+)
 from app.infrastructure.models.project import ProjectMemberModel, ProjectModel
 from app.infrastructure.models.user import UserModel
 from app.api.schemas.collaboration import (
@@ -717,8 +722,11 @@ async def request_project_call(
     project_id: UUID,
     body: CallCreateRequest,
     actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
     use_case: Annotated[RequestProjectCall, Depends(get_request_project_call)],
 ) -> CallResponse:
+    if actor.role is not UserRole.CUSTOMER:
+        await require_feature(session, str(actor.id), "voice_and_video_calls", actor.role)
     ec = await use_case.execute(
         project_id,
         actor,
@@ -727,6 +735,10 @@ async def request_project_call(
         duration_minutes=body.duration_minutes,
         notes=body.notes,
     )
+    if actor.role is not UserRole.CUSTOMER:
+        await record_usage_event(
+            session, str(actor.id), "call_created", meta={"project_id": str(project_id)}
+        )
     return _call_resp(ec)
 
 
@@ -1147,7 +1159,10 @@ async def chat_my_briefing(
     session: Annotated[AsyncSession, Depends(get_session)],
     issue_use_case: IssueInvoiceDep,
 ) -> BriefingChatResponse:
-    return await _run_persisted_ai_chat(session, actor, body, issue_use_case=issue_use_case)
+    await require_feature(session, str(actor.id), "ai_assistant", actor.role)
+    resp = await _run_persisted_ai_chat(session, actor, body, issue_use_case=issue_use_case)
+    await record_usage_event(session, str(actor.id), "ai_request")
+    return resp
 
 
 @router.get("/creators/me/invoices/ai", response_model=list[AiGeneratedInvoiceDto])
@@ -1378,6 +1393,8 @@ async def update_message_auto_reply_setting(
             status_code=403,
             detail="Only creators and studio admins can configure AI auto-reply.",
         )
+    if body.enabled:
+        await require_feature(session, str(actor.id), "ai_assistant", actor.role)
     now = datetime.now(timezone.utc)
     row = await session.get(MessageAutoReplySettingModel, str(actor.id))
     if row is None:
@@ -2446,6 +2463,9 @@ async def add_creator_team_member(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> StudioTeamMemberCreateResponse:
+    # Only internal staff/collaborators count towards paid staff seat allowances (clients never count).
+    if body.role != "customer":
+        await require_staff_seat_capacity(session, str(actor.id), actor.role)
     now = datetime.now(timezone.utc)
     fn = body.first_name.strip()
     ln = body.last_name.strip()
@@ -2591,6 +2611,9 @@ async def upsert_project_settings(
 ) -> ProjectSettingsDto:
     now = datetime.now(timezone.utc)
     row = await session.get(ProjectSettingsModel, project_id)
+    prev_disable_screenshots = bool(row.disable_screenshots) if row is not None else False
+    if body.disable_screenshots and not prev_disable_screenshots and actor.role is not UserRole.CUSTOMER:
+        await require_feature(session, str(actor.id), "screenshot_prevention", actor.role)
     if row is None:
         row = ProjectSettingsModel(
             project_id=project_id,
@@ -2636,8 +2659,16 @@ async def update_project_team_assignments(
     """Assign team members to a project and/or specific project statuses/stages."""
     if actor.role is UserRole.CUSTOMER:
         raise HTTPException(status_code=403, detail="Only studio creators or admins can assign team members.")
+    has_stage_level_permissions = any(
+        bool(a.stages) and "all" not in a.stages for a in body.team_assignments
+    )
+    if has_stage_level_permissions:
+        await require_feature(session, str(actor.id), "advanced_staff_permissions", actor.role)
     now = datetime.now(timezone.utc)
     row = await session.get(ProjectSettingsModel, project_id)
+    prev_disable_screenshots = bool(row.disable_screenshots) if row is not None else False
+    if body.disable_screenshots and not prev_disable_screenshots and actor.role is not UserRole.CUSTOMER:
+        await require_feature(session, str(actor.id), "screenshot_prevention", actor.role)
     if row is None:
         row = ProjectSettingsModel(
             project_id=project_id,

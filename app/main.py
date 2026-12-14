@@ -34,6 +34,7 @@ from app.api.v1.routers import (  # noqa: E402 — must follow the line above
     share_preview,
     sharing,
     stats,
+    subscriptions,
     support,
 )
 from app.core.config import get_settings
@@ -285,6 +286,8 @@ def create_app() -> FastAPI:
     app.include_router(sharing.public_router, prefix="/api/v1")
     app.include_router(notifications.router, prefix="/api/v1")
     app.include_router(stats.router, prefix="/api/v1")
+    app.include_router(subscriptions.router, prefix="/api/v1")
+    app.include_router(subscriptions.admin_router, prefix="/api/v1")
     # At the root, not /api/v1: a crawler asks for the share URL itself.
     # nginx proxies /s/ here — see apps/web/nginx.conf.template.
     app.include_router(share_preview.router)

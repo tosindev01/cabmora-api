@@ -11,6 +11,11 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.application.services.entitlements import require_storage_capacity
+from app.domain.entities.user import UserRole
+from app.infrastructure.database import get_session
 
 from app.api.deps import (
     CurrentActiveUserDep,
@@ -78,6 +83,7 @@ async def request_upload(
     project_id: UUID,
     body: UploadRequest,
     actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
     use_case: Annotated[RequestUpload, Depends(get_request_upload)],
 ) -> UploadAuthorisationResponse:
     """Ask where to put a file — or learn it is already held.
@@ -86,6 +92,8 @@ async def request_upload(
     a ticket, and when the answer is an existing asset the client did not
     cause the creation of the bytes it now points at.
     """
+    if actor.role is UserRole.CREATOR:
+        await require_storage_capacity(session, str(actor.id), body.byte_size, actor.role)
     result = await use_case.execute(
         project_id=project_id,
         actor=actor,

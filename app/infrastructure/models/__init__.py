@@ -64,13 +64,23 @@ from app.infrastructure.models.creator_studio import (  # noqa: F401
     PortfolioItemModel,
 )
 from app.infrastructure.models.collaboration import (  # noqa: F401
+    AiConversationModel,
+    AiMessageModel,
     CommunityAutoFollowModel,
     CommunityCollaborationModel,
     CommunityCommentModel,
     CommunityFollowerModel,
     CommunityPostModel,
+    MessageAutoReplySettingModel,
     ProjectCallModel,
     ProjectSettingsModel,
     ProjectTaskModel,
     StudioTeamMemberModel,
+)
+from app.infrastructure.models.subscription import (  # noqa: F401
+    CreatorSubscriptionModel,
+    SubscriptionBillingEventModel,
+    SubscriptionPlanModel,
+    SubscriptionPromoSettingModel,
+    SubscriptionUsageEventModel,
 )
