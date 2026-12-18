@@ -49,7 +49,9 @@ class SqlAlchemyIssueReportRepository(IssueReportRepository):
 
     async def count_open(self) -> int:
         query = select(func.count()).select_from(IssueReportModel).where(
-            IssueReportModel.status != IssueStatus.RESOLVED.value
+            IssueReportModel.status.notin_(
+                [IssueStatus.RESOLVED.value, IssueStatus.CLOSED.value]
+            )
         )
         return int((await self._session.execute(query)).scalar() or 0)
 

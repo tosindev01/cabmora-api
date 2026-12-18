@@ -9,6 +9,7 @@ from app.domain.entities.issue_report import MAX_DETAIL, MAX_SUMMARY, IssueStatu
 class IssueCreateRequest(BaseModel):
     summary: str = Field(min_length=1, max_length=MAX_SUMMARY)
     detail: str = Field(min_length=1, max_length=MAX_DETAIL)
+    category: str = Field(default="General", min_length=1, max_length=64)
     #: Captured by the page, not typed. Clipped rather than rejected: a long
     #: URL is no reason to lose the report attached to it.
     page_path: str | None = Field(default=None, max_length=512)
@@ -16,6 +17,8 @@ class IssueCreateRequest(BaseModel):
 
 class IssueResponse(BaseModel):
     id: UUID
+    reference_number: str
+    category: str = "General"
     summary: str
     detail: str
     page_path: str | None

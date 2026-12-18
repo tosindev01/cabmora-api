@@ -15,6 +15,8 @@ class SubscriptionPlanDto(BaseModel):
     name: str
     tagline: str
     monthly_price_minor: int
+    yearly_price_minor: int = 0
+    yearly_discount_percent: int = 20
     currency: str = "GBP"
     storage_gb: int
     included_staff_seats: int
@@ -39,7 +41,8 @@ class SubscriptionPromoSettingsDto(BaseModel):
 
 
 class PublicSubscriptionCatalogResponse(BaseModel):
-    billing_cycle: Literal["monthly"] = "monthly"
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
+    yearly_discount_percent: int = 20
     currency: str = "GBP"
     plans: list[SubscriptionPlanDto]
     feature_catalog: list[SubscriptionFeatureMetaDto]
@@ -90,7 +93,8 @@ class CreatorSubscriptionDetailResponse(BaseModel):
     effective_plan_code: str
     effective_plan_name: str
     status: Literal["trialing", "active", "past_due", "canceled"]
-    billing_cycle: Literal["monthly"] = "monthly"
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
+    yearly_discount_percent: int = 20
     currency: str = "GBP"
     monthly_base_minor: int
     extra_staff_seats: int
@@ -128,6 +132,7 @@ class CreatorSubscriptionDetailResponse(BaseModel):
 
 class ChangePlanRequest(BaseModel):
     plan_code: Literal["starter", "professional", "business", "studio"]
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
     auto_purchase_extra_seats: bool = False
     apply_founding_offer: bool = True
 

@@ -39,6 +39,8 @@ admin_router = APIRouter(prefix="/admin/issues", tags=["support"])
 def _response(issue: IssueReport) -> IssueResponse:
     return IssueResponse(
         id=issue.id,
+        reference_number=issue.reference_number or f"CAB-{issue.created_at.year}-{issue.id.hex[:6].upper()}",
+        category=issue.category or "General",
         summary=issue.summary,
         detail=issue.detail,
         page_path=issue.page_path,
@@ -62,6 +64,7 @@ async def report_issue(
             summary=body.summary,
             detail=body.detail,
             page_path=body.page_path,
+            category=body.category,
         )
     )
 

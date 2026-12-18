@@ -65,10 +65,10 @@ class ProjectCall:
     def accept(self) -> None:
         if self.status is not CallStatus.PENDING:
             raise ValidationError("Only a pending call request can be accepted.")
-        room = f"cabmora-{str(self.id)[:12]}"
+        room = f"cabmora-call-{str(self.id)[:12]}"
         self.status = CallStatus.ACCEPTED
         self.meeting_room_id = room
-        self.meeting_url = f"https://meet.jit.si/{room}"
+        self.meeting_url = f"cabmora-call://{room}?mode=video"
         self.responded_at = datetime.now(timezone.utc)
 
     def decline(self) -> None:

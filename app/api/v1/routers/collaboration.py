@@ -3,7 +3,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -102,6 +102,8 @@ from app.api.schemas.collaboration import (
     DirectMessageItemDto,
     DirectMessageSendRequest,
     DirectMessageThreadDto,
+    DistanceCalculateRequest,
+    DistanceCalculateResponse,
     MessageAutoReplySettingDto,
     MessageAutoReplyUpdateRequest,
     GalleryDesignDto,
@@ -531,9 +533,10 @@ async def _load_live_referrals(
     total_earnings = sum(r.reward_amount for r in entries)
     pending_payouts = sum(r.reward_amount for r in entries if r.status != "Reward Paid")
     bonus_storage = sum(r.bonus_storage_gb for r in entries)
+    base_url = get_settings().public_base_url.rstrip("/")
     return CreatorReferralSummaryDto(
         referral_code=code,
-        referral_link=f"https://cabmora.com/flow/apply?ref={code}",
+        referral_link=f"{base_url}/flow/apply?ref={code}",
         tier="Gold Studio Ambassador" if len(entries) >= 3 else "Studio Ambassador",
         next_tier="Platinum Partner (0% Platform Fee)",
         tier_progress_percent=min(100, len(entries) * 20),
@@ -760,6 +763,103 @@ async def respond_to_project_call(
         call_id, actor, action=body.action, proposed_at=body.proposed_at
     )
     return _call_resp(ec)
+
+
+@router.post("/projects/calculate-distance", response_model=DistanceCalculateResponse)
+async def calculate_driving_distance(
+    body: DistanceCalculateRequest,
+    _actor: CurrentActiveUserDep,
+) -> DistanceCalculateResponse:
+    """Calculate actual driving distance & travel time between two manually entered locations.
+
+    Uses OpenStreetMap Nominatim for geocoding + OSRM public driving route engine for actual
+    road distance, with a clean Haversine road-factor fallback if external routing is unavailable.
+    """
+    from urllib.parse import quote_plus
+
+    origin_text = body.origin.strip()
+    dest_text = body.destination.strip()
+
+    async def _geocode(query: str) -> tuple[float, float, str] | None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=6.0,
+                headers={"User-Agent": "CabmoraFlow/1.0 (hello@cabmoramedia.com)"},
+            ) as client:
+                resp = await client.get(
+                    "https://nominatim.openstreetmap.org/search",
+                    params={"q": query, "format": "json", "limit": 1},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, list) and data:
+                        return (
+                            float(data[0]["lat"]),
+                            float(data[0]["lon"]),
+                            str(data[0].get("display_name") or query),
+                        )
+        except Exception:
+            pass
+        # Fallback to built-in city lookup
+        low = query.lower()
+        for city_name, coords in _CITY_COORDS.items():
+            if city_name in low:
+                return (coords[0], coords[1], query)
+        default_lat, default_lon = _CITY_COORDS["london"]
+        return (default_lat, default_lon, query)
+
+    orig_geo = await _geocode(origin_text)
+    dest_geo = await _geocode(dest_text)
+    assert orig_geo is not None and dest_geo is not None
+    lat1, lon1, orig_label = orig_geo
+    lat2, lon2, dest_label = dest_geo
+
+    distance_km = 0.0
+    duration_minutes = 0
+    distance_type: Literal["driving", "estimated"] = "estimated"
+
+    # Try OSRM public driving router for true road distance
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            osrm_url = (
+                f"https://router.project-osrm.org/route/v1/driving/"
+                f"{lon1},{lat1};{lon2},{lat2}?overview=false"
+            )
+            resp = await client.get(osrm_url)
+            if resp.status_code == 200:
+                payload = resp.json()
+                routes = payload.get("routes") or []
+                if routes:
+                    distance_km = round(float(routes[0]["distance"]) / 1000.0, 1)
+                    duration_minutes = max(1, round(float(routes[0]["duration"]) / 60.0))
+                    distance_type = "driving"
+    except Exception:
+        pass
+
+    if distance_type != "driving":
+        straight_km = _haversine_km(lat1, lon1, lat2, lon2)
+        distance_km = round(straight_km * 1.25, 1)
+        duration_minutes = max(5, round((distance_km / 62.0) * 60.0))
+
+    distance_miles = round(distance_km * 0.621371, 1)
+    hrs, mins = divmod(duration_minutes, 60)
+    duration_label = f"{hrs}h {mins}m" if hrs > 0 else f"{mins} min"
+    maps_url = (
+        f"https://www.google.com/maps/dir/?api=1"
+        f"&origin={quote_plus(origin_text)}&destination={quote_plus(dest_text)}&travelmode=driving"
+    )
+    return DistanceCalculateResponse(
+        origin=origin_text,
+        destination=dest_text,
+        origin_resolved=orig_label,
+        destination_resolved=dest_label,
+        distance_km=distance_km,
+        distance_miles=distance_miles,
+        duration_minutes=duration_minutes,
+        duration_label=duration_label,
+        distance_type=distance_type,
+        google_maps_url=maps_url,
+    )
 
 
 @router.get("/projects/{project_id}/logistics", response_model=ProjectLogisticsResponse)
@@ -1878,9 +1978,10 @@ async def _load_community_feed(
     )
     auto_follow_rows = list(await session.scalars(select(CommunityAutoFollowModel)))
 
-    # Refresh live user avatars from UserModel + storage so profile avatar updates sync in real time.
+    # Refresh live user avatars AND active subscription plan badge for every creator on the feed.
     creator_ids = {p.creator_id for p in post_rows if p.creator_id}
     live_avatars: dict[str, str] = {}
+    live_plans: dict[str, tuple[str, str]] = {}
     known_user_ids: set[str] = set()
     if creator_ids:
         user_rows = list(
@@ -1892,6 +1993,12 @@ async def _load_community_feed(
                 url = await _resolve_avatar(u.avatar_key, storage)
                 if url:
                     live_avatars[u.id] = url
+        for cid in creator_ids:
+            try:
+                ent = await resolve_entitlements(session, cid)
+                live_plans[cid] = (ent.plan.code, ent.plan.name)
+            except Exception:
+                continue
 
     comments_by_post: dict[str, list[CommunityCommentDto]] = {}
     for cm in comment_rows:
@@ -1945,6 +2052,8 @@ async def _load_community_feed(
                     if p.creator_id in known_user_ids
                     else p.creator_avatar
                 ),
+                creator_subscription_plan_code=live_plans.get(p.creator_id, ("", ""))[0],
+                creator_subscription_plan_name=live_plans.get(p.creator_id, ("", ""))[1],
                 caption=p.caption,
                 media_urls=media_urls,
                 likes_count=p.likes_count,
@@ -2435,6 +2544,26 @@ async def share_completed_job_to_community(
     creator_name = actor.full_name or actor.email
     handle = f"@{(actor.first_name or 'creator').lower()}"
     avatar_url = await _resolve_avatar(actor.avatar_key, storage)
+
+    resolved_media_refs: list[str] = list(body.media_urls or [])
+    if body.asset_ids:
+        selected_assets = list(
+            await session.scalars(
+                select(AssetModel).where(AssetModel.id.in_(body.asset_ids))
+            )
+        )
+        assets_by_id = {a.id: a for a in selected_assets}
+        for aid in body.asset_ids:
+            asset = assets_by_id.get(aid)
+            if asset is None or len(asset.content_hash) < 4:
+                continue
+            fname = (asset.filename or "").lower()
+            ext = f".{fname.rsplit('.', 1)[-1]}" if "." in fname else ""
+            key = f"assets/{asset.content_hash[:2]}/{asset.content_hash[2:4]}/{asset.content_hash}"
+            ref = f"storage://{key}#ext={ext}" if ext else f"storage://{key}"
+            if ref not in resolved_media_refs:
+                resolved_media_refs.append(ref)
+
     new_post = CommunityPostModel(
         id=f"post-{uuid4().hex[:10]}",
         project_id=body.project_id,
@@ -2443,7 +2572,7 @@ async def share_completed_job_to_community(
         client_name=body.client_name,
         location=body.location,
         venue_distance_km=0.0,
-        completed_date="Completed & Delivered • Just now",
+        completed_date="Completed & Delivered",
         deliverables_summary=body.deliverables_summary,
         creator_id=str(actor.id),
         creator_name=creator_name,
@@ -2451,7 +2580,7 @@ async def share_completed_job_to_community(
         creator_specialization="Cabmora Creator",
         creator_avatar=avatar_url,
         caption=body.caption,
-        media_urls_json=json.dumps(body.media_urls or []),
+        media_urls_json=json.dumps(resolved_media_refs),
         likes_count=0,
         liked_by_me=False,
         created_at_label="Just now",

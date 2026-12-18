@@ -19,19 +19,24 @@ MAX_DETAIL = 4000
 
 
 class IssueStatus(str, Enum):
-    OPEN = "open"
-    IN_PROGRESS = "in_progress"
-    RESOLVED = "resolved"
+    OPEN = "open"           # Displayed as "Pending"
+    IN_PROGRESS = "in_progress"  # Displayed as "Under Review"
+    RESOLVED = "resolved"   # Displayed as "Resolved"
+    CLOSED = "closed"       # Displayed as "Closed"
 
 
-#: What may follow what. Resolved is not an end state — something reported as
-#: fixed and still broken has to be able to come back, and a reporter who is
-#: told "resolved" when it is not is worse served than one told nothing.
+#: What may follow what. Allow smooth transitions across Pending, Under Review, Resolved, and Closed.
 _NEXT: dict[IssueStatus, frozenset[IssueStatus]] = {
-    IssueStatus.OPEN: frozenset({IssueStatus.IN_PROGRESS, IssueStatus.RESOLVED}),
-    IssueStatus.IN_PROGRESS: frozenset({IssueStatus.OPEN, IssueStatus.RESOLVED}),
-    IssueStatus.RESOLVED: frozenset({IssueStatus.OPEN, IssueStatus.IN_PROGRESS}),
+    IssueStatus.OPEN: frozenset({IssueStatus.IN_PROGRESS, IssueStatus.RESOLVED, IssueStatus.CLOSED}),
+    IssueStatus.IN_PROGRESS: frozenset({IssueStatus.OPEN, IssueStatus.RESOLVED, IssueStatus.CLOSED}),
+    IssueStatus.RESOLVED: frozenset({IssueStatus.OPEN, IssueStatus.IN_PROGRESS, IssueStatus.CLOSED}),
+    IssueStatus.CLOSED: frozenset({IssueStatus.OPEN, IssueStatus.IN_PROGRESS}),
 }
+
+
+def generate_issue_reference(issue_id: UUID, created_at: datetime | None = None) -> str:
+    year = (created_at or datetime.now(timezone.utc)).year
+    return f"CAB-{year}-{issue_id.hex[:6].upper()}"
 
 
 @dataclass
@@ -44,6 +49,8 @@ class IssueReport:
     #: The path they were on, captured by the page rather than typed. The
     #: single most useful field and the one nobody fills in by hand.
     page_path: str | None = None
+    category: str = "General"
+    reference_number: str | None = None
     status: IssueStatus = IssueStatus.OPEN
     #: Set when somebody closes it, with who and what they said.
     resolved_at: datetime | None = None
@@ -55,6 +62,9 @@ class IssueReport:
     def __post_init__(self) -> None:
         self.summary = self.summary.strip()
         self.detail = self.detail.strip()
+        self.category = (self.category or "General").strip()[:64] or "General"
+        if not self.reference_number:
+            self.reference_number = generate_issue_reference(self.id, self.created_at)
         if not self.summary:
             raise ValidationError("Tell us in a line what went wrong.")
         if len(self.summary) > MAX_SUMMARY:
@@ -66,14 +76,12 @@ class IssueReport:
 
     @property
     def is_open(self) -> bool:
-        return self.status is not IssueStatus.RESOLVED
+        return self.status not in (IssueStatus.RESOLVED, IssueStatus.CLOSED)
 
     def move_to(
         self, status: IssueStatus, *, by: UUID, resolution: str | None = None
     ) -> None:
         if status is self.status:
-            # Idempotent rather than an error: two people clicking "Resolve" on
-            # the same row is not a mistake worth a red banner.
             return
         if status not in _NEXT[self.status]:
             raise ValidationError(
@@ -81,13 +89,13 @@ class IssueReport:
             )
 
         self.status = status
-        if status is IssueStatus.RESOLVED:
-            self.resolved_at = datetime.now(timezone.utc)
+        if status in (IssueStatus.RESOLVED, IssueStatus.CLOSED):
+            self.resolved_at = self.resolved_at or datetime.now(timezone.utc)
             self.resolved_by = by
-            self.resolution = (resolution or "").strip() or None
+            if resolution is not None:
+                self.resolution = resolution.strip() or None
         else:
-            # Reopened. The old closing note would describe a fix that evidently
-            # did not hold, so it goes with the resolution it belonged to.
             self.resolved_at = None
             self.resolved_by = None
-            self.resolution = None
+            if resolution is not None:
+                self.resolution = resolution.strip() or None

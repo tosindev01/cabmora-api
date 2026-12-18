@@ -52,6 +52,7 @@ class CreatorSubscriptionModel(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     plan_code: Mapped[str] = mapped_column(String(32), default="starter", index=True)
+    billing_cycle: Mapped[str] = mapped_column(String(16), default="monthly")  # monthly | yearly
     status: Mapped[str] = mapped_column(
         String(32), default="trialing", index=True
     )  # trialing | active | past_due | canceled

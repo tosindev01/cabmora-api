@@ -15,6 +15,8 @@ class IssueReportModel(Base):
     summary: Mapped[str] = mapped_column(String(160))
     detail: Mapped[str] = mapped_column(Text)
     page_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    reference_number: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    category: Mapped[str] = mapped_column(String(64), default="General")
     #: Indexed because the console's default view is "the open ones", and that
     #: filter runs on every load of the inbox.
     status: Mapped[str] = mapped_column(String(20), index=True, default=IssueStatus.OPEN.value)
@@ -32,6 +34,8 @@ class IssueReportModel(Base):
             summary=self.summary,
             detail=self.detail,
             page_path=self.page_path,
+            reference_number=self.reference_number,
+            category=self.category or "General",
             status=IssueStatus(self.status),
             resolved_at=self.resolved_at,
             resolved_by=UUID(self.resolved_by) if self.resolved_by else None,
@@ -47,6 +51,8 @@ class IssueReportModel(Base):
             summary=issue.summary,
             detail=issue.detail,
             page_path=issue.page_path,
+            reference_number=issue.reference_number,
+            category=issue.category,
             status=issue.status.value,
             resolved_at=issue.resolved_at,
             resolved_by=str(issue.resolved_by) if issue.resolved_by else None,

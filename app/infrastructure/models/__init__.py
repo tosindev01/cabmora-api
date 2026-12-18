@@ -84,3 +84,4 @@ from app.infrastructure.models.subscription import (  # noqa: F401
     SubscriptionPromoSettingModel,
     SubscriptionUsageEventModel,
 )
+from app.infrastructure.models.expense import CreatorExpenseModel  # noqa: F401

@@ -270,6 +270,8 @@ class CommunityPostDto(BaseModel):
     creator_handle: str
     creator_specialization: str
     creator_avatar: str
+    creator_subscription_plan_code: str = ""
+    creator_subscription_plan_name: str = ""
     caption: str
     media_urls: list[str] = Field(default_factory=list)
     likes_count: int
@@ -295,6 +297,25 @@ class CommunityShareCompletedJobRequest(BaseModel):
     deliverables_summary: str = "Full Gallery + 4K Highlight Film"
     caption: str = Field(min_length=1, max_length=2000)
     media_urls: list[str] = Field(default_factory=list)
+    asset_ids: list[str] = Field(default_factory=list)
+
+
+class DistanceCalculateRequest(BaseModel):
+    origin: str = Field(min_length=2, max_length=240)
+    destination: str = Field(min_length=2, max_length=240)
+
+
+class DistanceCalculateResponse(BaseModel):
+    origin: str
+    destination: str
+    origin_resolved: str
+    destination_resolved: str
+    distance_km: float
+    distance_miles: float
+    duration_minutes: int
+    duration_label: str
+    distance_type: Literal["driving", "estimated"]
+    google_maps_url: str
 
 
 class CommunityCommentRequest(BaseModel):

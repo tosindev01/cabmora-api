@@ -51,12 +51,21 @@ router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
 admin_router = APIRouter(prefix="/admin/subscriptions", tags=["admin-subscriptions"])
 
 
+YEARLY_DISCOUNT_PERCENT = 20
+
+
+def _yearly_price_minor(monthly_minor: int) -> int:
+    return round(monthly_minor * 12 * (100 - YEARLY_DISCOUNT_PERCENT) / 100)
+
+
 def _plan_dto(p: SubscriptionPlanModel) -> SubscriptionPlanDto:
     return SubscriptionPlanDto(
         code=p.code,
         name=p.name,
         tagline=p.tagline or "",
         monthly_price_minor=p.monthly_price_minor,
+        yearly_price_minor=_yearly_price_minor(p.monthly_price_minor),
+        yearly_discount_percent=YEARLY_DISCOUNT_PERCENT,
         currency=p.currency or "GBP",
         storage_gb=p.storage_gb,
         included_staff_seats=p.included_staff_seats,
@@ -150,7 +159,8 @@ async def _build_creator_subscription_detail(
         effective_plan_code=ent.effective_plan.code,
         effective_plan_name=ent.effective_plan.name,
         status=status_literal,  # type: ignore[arg-type]
-        billing_cycle="monthly",
+        billing_cycle="yearly" if getattr(sub, "billing_cycle", "monthly") == "yearly" else "monthly",
+        yearly_discount_percent=YEARLY_DISCOUNT_PERCENT,
         currency="GBP",
         monthly_base_minor=base_minor,
         extra_staff_seats=ent.extra_staff_seats,
@@ -295,26 +305,34 @@ async def change_my_plan(
         sub.founding_member = True
         sub.founding_months_remaining = int(promo.founding_duration_months or 3)
 
-    gross_minor = target_plan.monthly_price_minor + (
+    is_yearly = body.billing_cycle == "yearly"
+    monthly_gross_minor = target_plan.monthly_price_minor + (
         int(sub.extra_staff_seats or 0) * target_plan.extra_seat_price_minor
     )
+    gross_minor = _yearly_price_minor(monthly_gross_minor) if is_yearly else monthly_gross_minor
     if sub.founding_member and sub.founding_months_remaining > 0:
         pct = int(promo.founding_discount_percent or 30)
         discount_minor = round(gross_minor * pct / 100)
     net_minor = max(0, gross_minor - discount_minor)
 
     sub.plan_code = target_plan.code
+    sub.billing_cycle = "yearly" if is_yearly else "monthly"
     sub.status = "active"
     sub.cancel_at_period_end = False
     sub.canceled_at = None
     sub.payment_failed_at = None
     sub.grace_period_ends_at = None
     sub.current_period_start = now
-    sub.current_period_end = now + timedelta(days=30)
+    sub.current_period_end = now + timedelta(days=365 if is_yearly else 30)
     sub.updated_at = now
 
     event_type = "plan_upgrade" if is_upgrade else "plan_downgrade"
-    desc = f"Switched to Cabmora Flow {target_plan.name} (£{target_plan.monthly_price_minor / 100:.2f}/month)"
+    cycle_label = (
+        f"£{_yearly_price_minor(target_plan.monthly_price_minor) / 100:.2f}/year (20% off)"
+        if is_yearly
+        else f"£{target_plan.monthly_price_minor / 100:.2f}/month"
+    )
+    desc = f"Switched to Cabmora Flow {target_plan.name} ({cycle_label})"
     if discount_minor > 0:
         desc += f" — Founding Members {promo.founding_discount_percent}% off applied"
 
@@ -336,7 +354,10 @@ async def change_my_plan(
     detail = await _build_creator_subscription_detail(session, str(actor.id), actor.role)
     return ChangePlanResponse(
         changed=True,
-        message=f"Your Cabmora Flow plan is now {target_plan.name} (monthly GBP billing).",
+        message=(
+            f"Your Cabmora Flow plan is now {target_plan.name} "
+            f"({'yearly GBP — 20% off' if is_yearly else 'monthly GBP'})."
+        ),
         downgrade_blockers=[],
         subscription=detail,
     )

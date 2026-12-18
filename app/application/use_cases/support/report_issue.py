@@ -28,7 +28,13 @@ class ReportIssue:
         self._notifier = notifier
 
     async def execute(
-        self, *, actor: User, summary: str, detail: str, page_path: str | None
+        self,
+        *,
+        actor: User,
+        summary: str,
+        detail: str,
+        page_path: str | None,
+        category: str = "General",
     ) -> IssueReport:
         # Validation lives in the entity, so the same rules apply wherever one
         # is built — including a seed script or a future email-in channel.
@@ -38,6 +44,7 @@ class ReportIssue:
                 summary=summary,
                 detail=detail,
                 page_path=page_path,
+                category=category,
             )
         )
         # The reporter is left out: they pressed the button, and a bell telling
