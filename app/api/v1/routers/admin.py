@@ -345,15 +345,65 @@ async def send_test_email(
     body: TestEmailRequest,
     _admin: CurrentAdminDep,
 ) -> dict:
-    """Verify live Mailtrap delivery directly from the API and report exact status."""
+    """Verify live email delivery (Resend or Mailtrap) directly from the API."""
     settings = get_settings()
+    resend_key = (settings.resend_api_key or "").strip()
+    if resend_key:
+        from_header = (
+            f"{settings.resend_sender_name} <{settings.resend_sender}>"
+            if settings.resend_sender_name and "<" not in settings.resend_sender
+            else settings.resend_sender
+        )
+        payload = {
+            "from": from_header,
+            "to": [str(body.to)],
+            "reply_to": settings.support_email,
+            "subject": "Cabmora Flow Email Service — Active & Verified",
+            "html": (
+                "<p>Your <strong>Cabmora Flow</strong> Resend email service is live and delivering "
+                "invites, booking confirmations, galleries, invoices, and message notifications.</p>"
+            ),
+            "text": (
+                "Your Cabmora Flow Resend email service is live and delivering "
+                "invites, booking confirmations, galleries, invoices, and message notifications."
+            ),
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    "https://api.resend.com/emails",
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {resend_key}",
+                        "Content-Type": "application/json",
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Could not reach Resend API: {exc}",
+            ) from exc
+
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Resend returned HTTP {resp.status_code}: {resp.text[:300]}",
+            )
+        return {
+            "sent": True,
+            "provider": "resend",
+            "from": from_header,
+            "to": str(body.to),
+            "resend_id": resp.json().get("id"),
+        }
+
     token = (settings.mailtrap_api_token or "").strip()
     if not token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                "MAILTRAP_API_TOKEN is not set. Add MAILTRAP_API_TOKEN to Railway "
-                "or .env to activate live Mailtrap email delivery."
+                "No email API key is set. Add RESEND_API_KEY (recommended) or "
+                "MAILTRAP_API_TOKEN to Railway or .env to activate live email delivery."
             ),
         )
     payload = {

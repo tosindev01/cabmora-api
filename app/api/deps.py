@@ -186,6 +186,7 @@ from app.infrastructure.repositories.enquiry_repository_impl import (
 )
 from app.infrastructure.email.logging_email_sender import LoggingEmailSender
 from app.infrastructure.email.mailtrap_email_sender import MailtrapEmailSender
+from app.infrastructure.email.resend_email_sender import ResendEmailSender
 from app.infrastructure.scheduling.google_calendar_scheduler import (
     GoogleCalendarScheduler,
 )
@@ -317,6 +318,15 @@ def get_email_sender() -> EmailSender:
     `mailtrap` and no token, so an unreachable branch here is not possible.
     """
     settings = get_settings()
+    resend_key = (settings.resend_api_key or "").strip()
+    if settings.email_backend == "resend" or resend_key:
+        return ResendEmailSender(
+            api_key=resend_key,
+            sender_email=settings.resend_sender,
+            sender_name=settings.resend_sender_name,
+            support_email=settings.support_email,
+            admin_base_url=settings.admin_base_url,
+        )
     token = (settings.mailtrap_api_token or "").strip()
     if settings.email_backend == "mailtrap" or token:
         return MailtrapEmailSender(

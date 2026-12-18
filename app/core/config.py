@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     #: "mailtrap" once a token exists; the guard below refuses the combination
     #: of a real backend with no credentials.
     email_backend: str = "logging"
+    resend_api_key: str | None = None
+    resend_sender: str = "onboarding@resend.dev"
+    resend_sender_name: str = "Cabmora Flow"
     mailtrap_api_token: str | None = None
     #: The From address. Must be on a domain Mailtrap has verified: two DKIM
     #: CNAMEs, a return-path CNAME and a DMARC TXT on `cabmoramedia.com`. (No
@@ -79,15 +82,15 @@ class Settings(BaseSettings):
     #: `cabmora.com` is not a registered domain and must never appear here.
     #: Until verification completes the only sender that works is Mailtrap's
     #: demo domain, which delivers solely to the account owner.
-    mailtrap_sender: str = "hello@cabmoramedia.com"
-    mailtrap_sender_name: str = "Cabmora"
+    mailtrap_sender: str = "onboarding@resend.dev"
+    mailtrap_sender_name: str = "Cabmora Flow"
     #: Printed in every footer and set as Reply-To. Deliberately not derived
     #: from `mailtrap_sender`: the From address is constrained by what the
     #: provider will let us send as, this one by what mailbox a human reads.
     #: They coincide only once our own domain is verified. Point this at a
     #: monitored mailbox — several emails invite a reply ("tell us if the time
     #: doesn't suit"), and that reply has to land somewhere.
-    support_email: str = "hello@cabmoramedia.com"
+    support_email: str = "cabmoramedia@gmail.com"
     #: "r2" hands the browser presigned URLs so bytes never touch the
     #: container. "local" writes to disk and serves through this API —
     #: development only, and refused outside it, because Railway containers are
@@ -196,7 +199,7 @@ class Settings(BaseSettings):
     founded_year: int | None = None
     #: Where enquiry notifications go. Without this a lead lands in a table
     #: nobody is watching.
-    enquiry_notification_email: str | None = None
+    enquiry_notification_email: str | None = "cabmoramedia@gmail.com"
     #: The admin console's origin, used to deep-link a notification straight to
     #: the lead. Separate from `public_base_url`: the console is a different app
     #: on its own subdomain. Unset simply omits the link.
@@ -258,9 +261,11 @@ class Settings(BaseSettings):
         ):
             self.media_backend = "r2"
 
-        # Auto-activate Mailtrap whenever an API token is configured so setting
-        # MAILTRAP_API_TOKEN in Railway or .env enables live email delivery immediately.
-        if (self.mailtrap_api_token or "").strip():
+        # Auto-activate Resend (primary) or Mailtrap whenever an API key is configured
+        # so setting RESEND_API_KEY in Railway or .env enables live email delivery immediately.
+        if (self.resend_api_key or "").strip():
+            self.email_backend = "resend"
+        elif (self.mailtrap_api_token or "").strip():
             self.email_backend = "mailtrap"
 
         if self.environment == "local":
@@ -290,6 +295,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "JWT_SECRET_KEY is still the shipped default — anyone with the "
                 "repo could mint an admin token. Set a real secret."
+            )
+        if self.email_backend == "resend" and not self.resend_api_key:
+            raise ValueError(
+                "EMAIL_BACKEND=resend but RESEND_API_KEY is unset. Refusing "
+                "to start: transactional emails would look healthy and deliver nothing."
             )
         if self.email_backend == "mailtrap" and not self.mailtrap_api_token:
             raise ValueError(

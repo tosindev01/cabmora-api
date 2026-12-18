@@ -784,7 +784,7 @@ async def calculate_driving_distance(
         try:
             async with httpx.AsyncClient(
                 timeout=6.0,
-                headers={"User-Agent": "CabmoraFlow/1.0 (hello@cabmoramedia.com)"},
+                headers={"User-Agent": "CabmoraFlow/1.0 (cabmoramedia@gmail.com)"},
             ) as client:
                 resp = await client.get(
                     "https://nominatim.openstreetmap.org/search",
