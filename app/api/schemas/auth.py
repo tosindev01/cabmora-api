@@ -18,6 +18,9 @@ class RegisterRequest(BaseModel):
     # accepting a role would let anyone register themselves as an admin. With
     # only these two spellings accepted, that is unreachable by construction.
     account_type: Literal["customer", "creator"] = "customer"
+    plan_code: Literal["starter", "professional", "business", "studio"] | None = None
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
+    studio_name: str | None = Field(default=None, max_length=160)
     # Deliberately no `confirm_password`. The server cannot verify anything the
     # client cannot — a buggy or hostile client simply sends the same string
     # twice — so it would only put the secret on the wire and into request logs

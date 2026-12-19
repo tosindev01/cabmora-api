@@ -226,8 +226,11 @@ async def ensure_subscription_catalog(session: AsyncSession) -> tuple[list[Subsc
 async def get_or_create_creator_subscription(
     session: AsyncSession,
     user_id: str,
+    *,
+    preferred_plan_code: str | None = None,
+    billing_cycle: str = "monthly",
 ) -> CreatorSubscriptionModel:
-    """Return a creator's subscription row, starting a 30-day Business-level Free Trial if new."""
+    """Return a creator's subscription row, starting a 30-day Free Trial on their chosen plan if new."""
     plans, promo = await ensure_subscription_catalog(session)
     sub = await session.scalar(
         select(CreatorSubscriptionModel).where(CreatorSubscriptionModel.user_id == user_id)
@@ -236,13 +239,25 @@ async def get_or_create_creator_subscription(
         return sub
 
     now = datetime.now(timezone.utc)
+    valid_codes = {p.code for p in plans}
+    normalized_cycle = "yearly" if billing_cycle == "yearly" else "monthly"
+    chosen_code = (
+        preferred_plan_code
+        if preferred_plan_code and preferred_plan_code in valid_codes
+        else None
+    )
+
     if promo.trial_enabled and promo.trial_days > 0:
-        trial_tier = promo.trial_feature_tier if any(p.code == promo.trial_feature_tier for p in plans) else "business"
+        trial_tier = (
+            chosen_code
+            or (promo.trial_feature_tier if promo.trial_feature_tier in valid_codes else "business")
+        )
         sub = CreatorSubscriptionModel(
             id=f"sub-{uuid4().hex[:12]}",
             user_id=user_id,
             plan_code=trial_tier,
             status="trialing",
+            billing_cycle=normalized_cycle,
             extra_staff_seats=0,
             trial_started_at=now,
             trial_ends_at=now + timedelta(days=promo.trial_days),
@@ -259,7 +274,7 @@ async def get_or_create_creator_subscription(
                 user_id=user_id,
                 subscription_id=sub.id,
                 event_type="trial_started",
-                description=f"Started {promo.trial_days}-day Free Trial ({trial_tier.title()}-level access, no card required)",
+                description=f"Started {promo.trial_days}-day Free Trial ({trial_tier.title()} {normalized_cycle} plan, no card required)",
                 amount_minor=0,
                 discount_applied_minor=0,
                 currency="GBP",
@@ -268,14 +283,17 @@ async def get_or_create_creator_subscription(
             )
         )
     else:
+        starter_tier = chosen_code or "starter"
+        period_days = 365 if normalized_cycle == "yearly" else 30
         sub = CreatorSubscriptionModel(
             id=f"sub-{uuid4().hex[:12]}",
             user_id=user_id,
-            plan_code="starter",
+            plan_code=starter_tier,
             status="active",
+            billing_cycle=normalized_cycle,
             extra_staff_seats=0,
             current_period_start=now,
-            current_period_end=now + timedelta(days=30),
+            current_period_end=now + timedelta(days=period_days),
             cancel_at_period_end=False,
             created_at=now,
             updated_at=now,

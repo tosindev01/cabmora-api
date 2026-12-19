@@ -2,8 +2,15 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Response, UploadFile, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import throttle
+from app.infrastructure.database import get_session
+from app.application.services.entitlements import get_or_create_creator_subscription
+from app.domain.entities.creator_studio import CreatorStudio, normalise_slug
+from app.infrastructure.repositories.creator_studio_repository_impl import (
+    SqlAlchemyCreatorStudioRepository,
+)
 from app.api.deps import (
     CurrentActiveUserDep,
     MediaStorageDep,
@@ -121,6 +128,7 @@ def _to_user_response(user, avatar_url: str | None = None) -> UserResponse:
 async def register(
     body: RegisterRequest,
     use_case: Annotated[RegisterUser, Depends(get_register_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> UserResponse:
     user = await use_case.execute(
         email=body.email,
@@ -129,6 +137,33 @@ async def register(
         password=body.password,
         account_type=body.account_type,
     )
+    if user.role is UserRole.CREATOR:
+        # Immediately provision the creator's Cabmora Flow subscription (30-day free trial
+        # or chosen plan tier) — no manual admin approval required.
+        await get_or_create_creator_subscription(
+            session,
+            str(user.id),
+            preferred_plan_code=body.plan_code,
+            billing_cycle=body.billing_cycle,
+        )
+        studio_title = (body.studio_name or "").strip()
+        if studio_title:
+            try:
+                repo = SqlAlchemyCreatorStudioRepository(session)
+                base_slug = normalise_slug(studio_title)
+                existing_slug = await repo.get_by_slug(base_slug)
+                slug = f"{base_slug}-{str(user.id)[:6]}" if existing_slug else base_slug
+                await repo.save(
+                    CreatorStudio(
+                        user_id=user.id,
+                        slug=slug,
+                        is_published=False,
+                        studio_name=studio_title,
+                        primary_email=user.email,
+                    )
+                )
+            except Exception:
+                logger.warning("Could not pre-seed studio name for creator %s", user.id, exc_info=True)
     return _to_user_response(user)
 
 
