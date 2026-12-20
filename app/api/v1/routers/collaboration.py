@@ -3196,3 +3196,141 @@ async def send_gallery_to_client(
         status="live",
         notified_message_id=dm.id,
     )
+
+
+# ── Creator Persisted Watermark Settings ─────────────────────────────────────
+
+
+@router.get("/creators/me/watermark-settings")
+async def get_my_watermark_settings(
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict:
+    from app.infrastructure.models.creator_extras import CreatorWatermarkSettingModel
+
+    row = await session.get(CreatorWatermarkSettingModel, str(actor.id))
+    return {
+        "config": dict(row.config_json) if row and isinstance(row.config_json, dict) else {},
+        "updated_at": row.updated_at.isoformat() if row else None,
+    }
+
+
+@router.put("/creators/me/watermark-settings")
+async def update_my_watermark_settings(
+    body: dict,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict:
+    from app.infrastructure.models.creator_extras import CreatorWatermarkSettingModel
+
+    now = datetime.now(timezone.utc)
+    config = body.get("config") if isinstance(body.get("config"), dict) else body
+    row = await session.get(CreatorWatermarkSettingModel, str(actor.id))
+    if row is None:
+        row = CreatorWatermarkSettingModel(
+            user_id=str(actor.id),
+            config_json=dict(config),
+            updated_at=now,
+        )
+        session.add(row)
+    else:
+        row.config_json = dict(config)
+        row.updated_at = now
+    await session.commit()
+    return {"config": dict(row.config_json), "updated_at": now.isoformat()}
+
+
+# ── Synced Project Gallery Favorites (PostgreSQL) ────────────────────────────
+
+
+@router.get("/projects/{project_id}/favorites")
+async def list_project_favorites(
+    project_id: UUID,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict:
+    from app.infrastructure.models.creator_extras import GalleryFavoriteModel
+
+    proj = await session.get(ProjectModel, str(project_id))
+    if proj is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if actor.role not in (UserRole.ADMIN, UserRole.COORDINATOR) and str(actor.id) not in (
+        proj.creator_id,
+        proj.customer_id,
+    ):
+        raise HTTPException(status_code=403, detail="Not permitted to view project favorites.")
+
+    rows = list(
+        await session.scalars(
+            select(GalleryFavoriteModel).where(GalleryFavoriteModel.project_id == str(project_id))
+        )
+    )
+    my_key = f"user:{actor.id}"
+    my_asset_ids = [r.asset_id for r in rows if r.actor_key == my_key]
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.asset_id] = counts.get(r.asset_id, 0) + 1
+    return {
+        "my_favorite_asset_ids": my_asset_ids,
+        "favorite_counts": counts,
+        "total_favorites": len(rows),
+    }
+
+
+@router.post("/projects/{project_id}/favorites/{asset_id}/toggle")
+async def toggle_project_favorite(
+    project_id: UUID,
+    asset_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict:
+    from app.infrastructure.models.creator_extras import GalleryFavoriteModel
+
+    proj = await session.get(ProjectModel, str(project_id))
+    if proj is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if actor.role not in (UserRole.ADMIN, UserRole.COORDINATOR) and str(actor.id) not in (
+        proj.creator_id,
+        proj.customer_id,
+    ):
+        raise HTTPException(status_code=403, detail="Not permitted to update project favorites.")
+
+    my_key = f"user:{actor.id}"
+    existing = await session.scalar(
+        select(GalleryFavoriteModel).where(
+            GalleryFavoriteModel.project_id == str(project_id),
+            GalleryFavoriteModel.asset_id == asset_id,
+            GalleryFavoriteModel.actor_key == my_key,
+        )
+    )
+    if existing is not None:
+        await session.delete(existing)
+        favorited = False
+    else:
+        session.add(
+            GalleryFavoriteModel(
+                id=f"fav-{uuid4().hex[:12]}",
+                project_id=str(project_id),
+                asset_id=asset_id,
+                actor_key=my_key,
+                actor_name=actor.full_name or actor.email,
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        favorited = True
+    await session.commit()
+
+    rows = list(
+        await session.scalars(
+            select(GalleryFavoriteModel).where(GalleryFavoriteModel.project_id == str(project_id))
+        )
+    )
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.asset_id] = counts.get(r.asset_id, 0) + 1
+    return {
+        "asset_id": asset_id,
+        "favorited": favorited,
+        "my_favorite_asset_ids": [r.asset_id for r in rows if r.actor_key == my_key],
+        "favorite_counts": counts,
+    }

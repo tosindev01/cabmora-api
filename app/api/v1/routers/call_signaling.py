@@ -13,9 +13,39 @@ from dataclasses import dataclass
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
+from app.core.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/calls", tags=["calls-signaling"])
+
+DEFAULT_ICE_SERVERS: list[dict] = [
+    {"urls": "stun:stun.l.google.com:19302"},
+    {"urls": "stun:stun1.l.google.com:19302"},
+    {"urls": "stun:stun.cloudflare.com:3478"},
+]
+
+
+@router.get("/ice-servers")
+async def get_ice_servers() -> dict:
+    """Return STUN plus any configured TURN servers (e.g. Cloudflare Realtime TURN)."""
+    servers = list(DEFAULT_ICE_SERVERS)
+    raw = (get_settings().webrtc_ice_servers_json or "").strip()
+    has_turn = False
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict) and item.get("urls"):
+                        servers.append(item)
+                        urls = item.get("urls")
+                        url_list = urls if isinstance(urls, list) else [str(urls)]
+                        if any(str(u).startswith(("turn:", "turns:")) for u in url_list):
+                            has_turn = True
+        except Exception:
+            logger.warning("Invalid WEBRTC_ICE_SERVERS_JSON; using default STUN servers only.")
+    return {"ice_servers": servers, "turn_configured": has_turn}
 
 
 @dataclass

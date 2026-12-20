@@ -85,3 +85,7 @@ from app.infrastructure.models.subscription import (  # noqa: F401
     SubscriptionUsageEventModel,
 )
 from app.infrastructure.models.expense import CreatorExpenseModel  # noqa: F401
+from app.infrastructure.models.creator_extras import (  # noqa: F401
+    CreatorWatermarkSettingModel,
+    GalleryFavoriteModel,
+)

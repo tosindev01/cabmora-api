@@ -572,14 +572,25 @@ def _funds_out(funds, payer) -> UnmatchedFundsResponse:
 
 # ── gateway ──────────────────────────────────────────────────
 @webhook_router.post("/stripe")
-async def stripe_webhook(request: Request, handle: HandleGatewayEventDep) -> dict:
+async def stripe_webhook(
+    request: Request,
+    handle: HandleGatewayEventDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict:
     """Always 200 once the signature verifies.
 
-    A non-2xx makes Stripe retry, and retrying will not fix an event we cannot
-    match to a payment. The idempotency table means a retry is harmless anyway.
+    Handles both Cabmora Flow creator subscription events and client invoice
+    checkout/payment webhooks on one unified Stripe webhook endpoint.
     """
+    from app.api.v1.routers.subscriptions import handle_stripe_subscription_webhook
+
     payload = await request.body()
     signature = request.headers.get("stripe-signature", "")
+    handled_sub = await handle_stripe_subscription_webhook(
+        session, payload=payload, signature=signature
+    )
+    if handled_sub:
+        return {"received": True, "kind": "creator_subscription"}
     await handle.execute(payload=payload, signature=signature)
     return {"received": True}
 

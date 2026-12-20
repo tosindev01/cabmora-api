@@ -289,3 +289,98 @@ async def add_shared_gallery_comment(
         resolved=False,
         created_at=now,
     )
+
+
+@public_router.get("/{token}/favorites")
+async def list_shared_gallery_favorites(
+    token: str,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    guest_key: str = "",
+) -> dict:
+    from app.infrastructure.models.creator_extras import GalleryFavoriteModel
+
+    token_hash = GalleryShare.hash_of(token)
+    share_row = await session.scalar(
+        select(GalleryShareModel).where(GalleryShareModel.token_hash == token_hash)
+    )
+    if share_row is None or not share_row.to_entity().is_usable:
+        raise HTTPException(status_code=404, detail="This link is no longer available.")
+
+    rows = list(
+        await session.scalars(
+            select(GalleryFavoriteModel).where(
+                GalleryFavoriteModel.project_id == share_row.project_id
+            )
+        )
+    )
+    clean_guest = guest_key.strip()[:80]
+    actor_key = f"guest:{clean_guest}" if clean_guest else f"guest:{token_hash[:16]}"
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.asset_id] = counts.get(r.asset_id, 0) + 1
+    return {
+        "my_favorite_asset_ids": [r.asset_id for r in rows if r.actor_key == actor_key],
+        "favorite_counts": counts,
+    }
+
+
+@public_router.post("/{token}/favorites/{asset_id}/toggle")
+async def toggle_shared_gallery_favorite(
+    token: str,
+    asset_id: str,
+    body: dict,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict:
+    from app.infrastructure.models.creator_extras import GalleryFavoriteModel
+
+    token_hash = GalleryShare.hash_of(token)
+    share_row = await session.scalar(
+        select(GalleryShareModel).where(GalleryShareModel.token_hash == token_hash)
+    )
+    if share_row is None or not share_row.to_entity().is_usable:
+        raise HTTPException(status_code=404, detail="This link is no longer available.")
+
+    clean_guest = str(body.get("guest_key") or "").strip()[:80]
+    guest_name = str(body.get("guest_name") or "Gallery Guest").strip()[:120]
+    actor_key = f"guest:{clean_guest}" if clean_guest else f"guest:{token_hash[:16]}"
+
+    existing = await session.scalar(
+        select(GalleryFavoriteModel).where(
+            GalleryFavoriteModel.project_id == share_row.project_id,
+            GalleryFavoriteModel.asset_id == asset_id,
+            GalleryFavoriteModel.actor_key == actor_key,
+        )
+    )
+    if existing is not None:
+        await session.delete(existing)
+        favorited = False
+    else:
+        session.add(
+            GalleryFavoriteModel(
+                id=f"fav-{uuid4().hex[:12]}",
+                project_id=share_row.project_id,
+                asset_id=asset_id,
+                actor_key=actor_key,
+                actor_name=guest_name,
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        favorited = True
+    await session.commit()
+
+    rows = list(
+        await session.scalars(
+            select(GalleryFavoriteModel).where(
+                GalleryFavoriteModel.project_id == share_row.project_id
+            )
+        )
+    )
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.asset_id] = counts.get(r.asset_id, 0) + 1
+    return {
+        "asset_id": asset_id,
+        "favorited": favorited,
+        "my_favorite_asset_ids": [r.asset_id for r in rows if r.actor_key == actor_key],
+        "favorite_counts": counts,
+    }

@@ -144,6 +144,19 @@ class ChangePlanResponse(BaseModel):
     subscription: CreatorSubscriptionDetailResponse
 
 
+class SubscriptionCheckoutResponse(BaseModel):
+    mode: Literal["stripe", "direct"]
+    checkout_url: str | None = None
+    session_id: str | None = None
+    message: str
+    downgrade_blockers: list[DowngradeBlockerDto] = Field(default_factory=list)
+    subscription: CreatorSubscriptionDetailResponse | None = None
+
+
+class BillingPortalResponse(BaseModel):
+    url: str
+
+
 class UpdateExtraSeatsRequest(BaseModel):
     extra_staff_seats: int = Field(ge=0, le=100)
 

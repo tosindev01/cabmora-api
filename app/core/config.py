@@ -118,6 +118,10 @@ class Settings(BaseSettings):
     #: cannot be verified, and an unverified callback marks invoices paid.
     stripe_webhook_secret: str | None = None
 
+    #: Optional JSON array of RTCIceServer objects (e.g. Cloudflare Realtime TURN)
+    #: returned by `GET /api/v1/calls/ice-servers` alongside free public STUN servers.
+    webrtc_ice_servers_json: str | None = None
+
     #: LLM keys for the strictly user-scoped, project-only Cabmora AI Assistant.
     #: Claude (Anthropic) is the primary agent when ANTHROPIC_API_KEY is set;
     #: Gemini/OpenAI or the deterministic Postgres engine act as fallbacks.
