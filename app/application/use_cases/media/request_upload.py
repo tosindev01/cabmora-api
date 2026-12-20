@@ -122,12 +122,16 @@ class RequestUpload:
 
         existing = await self._media.get_object(content_hash)
         if existing is not None:
-            # Identical bytes are already held. Claim them for this project and
-            # the upload is finished before it started.
-            return UploadAuthorisation(
-                key=existing.key,
-                asset=await self._claim(project, actor, existing, filename),
-            )
+            # Verify the bytes actually exist in the active storage backend before
+            # deduplicating. After switching storage backends (e.g. local -> R2) or
+            # an ephemeral container restart, the DB row may outlive the file on disk;
+            # in that case we must issue a real upload ticket so the browser re-uploads it.
+            blob_present = await self._storage.exists(key=existing.key)
+            if blob_present is not None:
+                return UploadAuthorisation(
+                    key=existing.key,
+                    asset=await self._claim(project, actor, existing, filename),
+                )
 
         return UploadAuthorisation(
             key=candidate.key,
