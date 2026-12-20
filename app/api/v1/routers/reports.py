@@ -26,6 +26,7 @@ from app.infrastructure.models.enquiry import EnquiryModel
 from app.infrastructure.models.expense import CreatorExpenseModel
 from app.infrastructure.models.invoice import InvoiceLineItemModel, InvoiceModel, PaymentModel
 from app.infrastructure.models.project import ProjectModel
+from app.infrastructure.models.user import UserModel
 
 router = APIRouter(prefix="/creators/me", tags=["creator-reports"])
 
@@ -90,6 +91,41 @@ class DailyActivityGroupDto(BaseModel):
     items: list[DailyActivityItemDto]
 
 
+class CashFlowBucketDto(BaseModel):
+    label: str
+    inflow_minor: int
+    outflow_minor: int
+    net_minor: int
+
+
+class CashFlowEntryDto(BaseModel):
+    id: str
+    date: str
+    timestamp_iso: str
+    direction: Literal["in", "out"]
+    category: str
+    title: str
+    reference: str
+    amount_minor: int
+    running_balance_minor: int
+
+
+class ReportInvoiceRowDto(BaseModel):
+    id: str
+    number: str
+    project_id: str
+    project_title: str
+    client_name: str
+    status: str
+    settlement: str
+    total_minor: int
+    paid_minor: int
+    balance_due_minor: int
+    currency: str
+    due_at: str | None = None
+    created_at: str
+
+
 class CreatorReportResponse(BaseModel):
     period: Literal["weekly", "monthly", "yearly"]
     period_label: str
@@ -104,12 +140,15 @@ class CreatorReportResponse(BaseModel):
     projects_due: int
     overall_progress_percent: int
     projects: list[ReportProjectRowDto]
-    # Financial Summary
+    # Financial Summary & Cash Flow
     total_income_minor: int
     total_expenses_minor: int
     net_profit_minor: int
     outstanding_minor: int
     expenses: list[CreatorExpenseDto]
+    cash_flow_series: list[CashFlowBucketDto] = Field(default_factory=list)
+    cash_flow_entries: list[CashFlowEntryDto] = Field(default_factory=list)
+    invoices: list[ReportInvoiceRowDto] = Field(default_factory=list)
     # Daily Activities
     completed_activities_count: int
     ongoing_activities_count: int
@@ -203,14 +242,29 @@ async def get_creator_reports(
     progress_values = [STAGE_PROGRESS.get(p.stage, 25) for p in period_projects]
     overall_progress = round(sum(progress_values) / len(progress_values)) if progress_values else 0
 
+    projects_by_id = {p.id: p for p in all_projects}
+    customer_ids = {p.customer_id for p in all_projects if p.customer_id}
+    customers_by_id: dict[str, UserModel] = {}
+    if customer_ids:
+        cust_rows = list(
+            await session.scalars(select(UserModel).where(UserModel.id.in_(customer_ids)))
+        )
+        customers_by_id = {u.id: u for u in cust_rows}
+
     report_project_rows: list[ReportProjectRowDto] = []
     for p in period_projects[:30]:
         is_due = p in projects_due
+        cust = customers_by_id.get(p.customer_id) if p.customer_id else None
+        client_label = (
+            f"{cust.first_name} {cust.last_name}".strip()
+            if cust
+            else (p.location or "Studio Client")
+        )
         report_project_rows.append(
             ReportProjectRowDto(
                 id=p.id,
                 title=p.title,
-                client_name=p.location or "Studio Project",
+                client_name=client_label,
                 event_type=p.event_type or "Studio",
                 stage=p.stage,
                 progress_percent=STAGE_PROGRESS.get(p.stage, 25),
@@ -225,12 +279,17 @@ async def get_creator_reports(
     outstanding_minor = 0
     currency = "GBP"
     period_payments: list[PaymentModel] = []
+    invoices_by_id: dict[str, InvoiceModel] = {}
+    report_invoice_rows: list[ReportInvoiceRowDto] = []
     if project_ids:
         invoices = list(
             await session.scalars(
-                select(InvoiceModel).where(InvoiceModel.project_id.in_(project_ids))
+                select(InvoiceModel)
+                .where(InvoiceModel.project_id.in_(project_ids))
+                .order_by(desc(InvoiceModel.created_at))
             )
         )
+        invoices_by_id = {inv.id: inv for inv in invoices}
         inv_ids = [inv.id for inv in invoices]
         if invoices and invoices[0].currency:
             currency = invoices[0].currency
@@ -267,10 +326,47 @@ async def get_creator_reports(
                     period_payments.append(pay)
 
         for inv in invoices:
+            inv_total = lines_by_inv.get(inv.id, 0)
+            inv_paid = paid_by_inv.get(inv.id, 0)
+            inv_due = max(0, inv_total - inv_paid)
             if inv.status == "issued":
-                inv_total = lines_by_inv.get(inv.id, 0)
-                due = max(0, inv_total - paid_by_inv.get(inv.id, 0))
-                outstanding_minor += due
+                outstanding_minor += inv_due
+
+            if inv.status in ("draft", "void"):
+                settlement = "not_applicable"
+            elif inv_due == 0 and inv_total > 0:
+                settlement = "paid"
+            elif inv_paid > 0:
+                settlement = "partial"
+            elif inv.due_at and (_aware(inv.due_at) or now) < now:
+                settlement = "overdue"
+            else:
+                settlement = "unpaid"
+
+            proj_row = projects_by_id.get(inv.project_id)
+            cust = customers_by_id.get(inv.customer_id) if inv.customer_id else None
+            client_name = (
+                f"{cust.first_name} {cust.last_name}".strip()
+                if cust
+                else (proj_row.title if proj_row else "Studio Client")
+            )
+            report_invoice_rows.append(
+                ReportInvoiceRowDto(
+                    id=inv.id,
+                    number=inv.number,
+                    project_id=inv.project_id,
+                    project_title=proj_row.title if proj_row else "Studio Project",
+                    client_name=client_name,
+                    status=inv.status,
+                    settlement=settlement,
+                    total_minor=inv_total,
+                    paid_minor=inv_paid,
+                    balance_due_minor=inv_due if inv.status != "void" else 0,
+                    currency=inv.currency or currency,
+                    due_at=inv.due_at.strftime("%-d %b %Y") if inv.due_at else None,
+                    created_at=(_aware(inv.created_at) or now).strftime("%-d %b %Y"),
+                )
+            )
 
     # Expenses logged by creator
     exp_stmt = (
@@ -284,6 +380,111 @@ async def get_creator_reports(
     expense_rows = list(await session.scalars(exp_stmt))
     total_expenses_minor = sum(int(e.amount_minor) for e in expense_rows)
     net_profit_minor = total_income_minor - total_expenses_minor
+
+    # ── Cash Flow Time-Series Buckets (Weekly=7 days, Monthly=5 weeks, Yearly=12 months) ──
+    bucket_defs: list[tuple[str, datetime, datetime]] = []
+    if period == "weekly":
+        for i in range(6, -1, -1):
+            day_start = (now - timedelta(days=i)).replace(hour=0, minute=0, second=0, microsecond=0)
+            day_end = day_start + timedelta(days=1)
+            bucket_defs.append((day_start.strftime("%a %-d"), day_start, day_end))
+    elif period == "monthly":
+        for i in range(4, -1, -1):
+            wk_end = (now - timedelta(days=i * 6)).replace(hour=23, minute=59, second=59, microsecond=0)
+            wk_start = (wk_end - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+            bucket_defs.append((f"{wk_start.strftime('%-d %b')}", wk_start, wk_end + timedelta(seconds=1)))
+    else:
+        year = now.year
+        month = now.month
+        months_list: list[tuple[int, int]] = []
+        for _ in range(12):
+            months_list.append((year, month))
+            month -= 1
+            if month == 0:
+                month = 12
+                year -= 1
+        months_list.reverse()
+        for y, m in months_list:
+            m_start = datetime(y, m, 1, tzinfo=timezone.utc)
+            m_end = (
+                datetime(y + 1, 1, 1, tzinfo=timezone.utc)
+                if m == 12
+                else datetime(y, m + 1, 1, tzinfo=timezone.utc)
+            )
+            bucket_defs.append((m_start.strftime("%b '%y"), m_start, m_end))
+
+    cash_flow_series: list[CashFlowBucketDto] = []
+    for label, b_start, b_end in bucket_defs:
+        inflow = sum(
+            int(p.amount_minor)
+            for p in period_payments
+            if (dt := _aware(p.created_at)) is not None and b_start <= dt < b_end
+        )
+        outflow = sum(
+            int(e.amount_minor)
+            for e in expense_rows
+            if (dt := _aware(e.expense_date)) is not None and b_start <= dt < b_end
+        )
+        cash_flow_series.append(
+            CashFlowBucketDto(
+                label=label,
+                inflow_minor=inflow,
+                outflow_minor=outflow,
+                net_minor=inflow - outflow,
+            )
+        )
+
+    # ── Chronological Cash Flow Statement Ledger (with Running Net Balance) ──
+    raw_cf: list[tuple[datetime, Literal["in", "out"], str, str, str, str, int]] = []
+    for pay in period_payments:
+        dt = _aware(pay.created_at) or now
+        inv_obj = invoices_by_id.get(pay.invoice_id)
+        proj_obj = projects_by_id.get(inv_obj.project_id) if inv_obj else None
+        raw_cf.append(
+            (
+                dt,
+                "in",
+                f"cf-in-{pay.id}",
+                "Invoice Payment",
+                f"{proj_obj.title if proj_obj else 'Client Invoice'} ({pay.method.replace('_', ' ').title()})",
+                inv_obj.number if inv_obj else (pay.reference or pay.id[:8]),
+                int(pay.amount_minor),
+            )
+        )
+    for exp in expense_rows:
+        dt = _aware(exp.expense_date) or now
+        proj_obj = projects_by_id.get(exp.project_id) if exp.project_id else None
+        raw_cf.append(
+            (
+                dt,
+                "out",
+                f"cf-out-{exp.id}",
+                exp.category,
+                exp.description,
+                proj_obj.title if proj_obj else "Studio Expense",
+                int(exp.amount_minor),
+            )
+        )
+
+    raw_cf.sort(key=lambda item: item[0])
+    running = 0
+    cf_entries_asc: list[CashFlowEntryDto] = []
+    for dt, direction, cid, cat, title, ref, amt in raw_cf:
+        running += amt if direction == "in" else -amt
+        cf_entries_asc.append(
+            CashFlowEntryDto(
+                id=cid,
+                date=dt.strftime("%-d %b %Y"),
+                timestamp_iso=dt.isoformat(),
+                direction=direction,
+                category=cat,
+                title=title,
+                reference=ref,
+                amount_minor=amt,
+                running_balance_minor=running,
+            )
+        )
+    cash_flow_entries = list(reversed(cf_entries_asc))
 
     # Daily Activities Aggregation
     activity_items: list[tuple[datetime, DailyActivityItemDto, bool]] = []
@@ -470,6 +671,9 @@ async def get_creator_reports(
             )
             for e in expense_rows
         ],
+        cash_flow_series=cash_flow_series,
+        cash_flow_entries=cash_flow_entries,
+        invoices=report_invoice_rows,
         completed_activities_count=sum(1 for _, _, d in activity_items if d),
         ongoing_activities_count=sum(1 for _, _, d in activity_items if not d),
         daily_activities=daily_groups,
