@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 from enum import Enum
 
 from app.domain.entities.enquiry import Enquiry, EnquiryStatus
-from app.domain.entities.user import User
+from app.domain.entities.user import User, UserRole
 from app.domain.repositories.enquiry_repository import EnquiryRepository
 from app.domain.repositories.user_repository import UserRepository
 
@@ -131,13 +131,13 @@ class TriageEnquiries:
     async def execute(
         self, *, actor: User, limit: int = 50, offset: int = 0
     ) -> Triage:
-        # `actor` is taken and deliberately not used to filter. Triage is the
-        # office's shared queue: a coordinator who only saw their own leads
-        # could not pick up an unassigned one, which is most of them. The guard
-        # on the route decides who may look at all.
-        del actor
+        # Creators only see open enquiries assigned to their own studio;
+        # admins and coordinators still see the shared office queue.
+        scoped_owner = actor.id if actor.role is UserRole.CREATOR else None
 
-        leads = await self._enquiries.list_open_by_event_date(limit=limit, offset=offset)
+        leads = await self._enquiries.list_open_by_event_date(
+            limit=limit, offset=offset, assigned_to=scoped_owner
+        )
 
         # One lookup for the page rather than one per row.
         owners = await self._users.get_many(
@@ -169,4 +169,7 @@ class TriageEnquiries:
                 )
             )
 
-        return Triage(items=items, open_total=await self._enquiries.count_open())
+        return Triage(
+            items=items,
+            open_total=await self._enquiries.count_open(assigned_to=scoped_owner),
+        )

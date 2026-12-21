@@ -20,6 +20,9 @@ class EnquiryCreateRequest(BaseModel):
     #: The slot the visitor picked, if they picked one. A request, not a
     #: booking — Cabmora confirms it before anything is in a diary.
     preferred_slot: datetime | None = None
+    #: Optional creator user ID when submitted from a specific creator's profile
+    #: or landing page so the lead routes exclusively to that creator.
+    creator_id: UUID | None = None
 
 
 class OpenSlotsResponse(BaseModel):

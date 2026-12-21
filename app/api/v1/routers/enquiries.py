@@ -58,6 +58,15 @@ async def submit_enquiry(
         customer_id=(
             caller.id if caller is not None and caller.role is UserRole.CUSTOMER else None
         ),
+        assigned_to=(
+            body.creator_id
+            if body.creator_id is not None
+            else (
+                caller.id
+                if caller is not None and caller.role is UserRole.CREATOR
+                else None
+            )
+        ),
     )
     return EnquiryResponse.model_validate(enquiry, from_attributes=True)
 

@@ -15,6 +15,7 @@ from app.api.deps import (
     CurrentActiveUserDep,
     IssueInvoiceDep,
     OptionalStorageDep,
+    OptionalUserDep,
     get_create_project_task,
     get_creator_briefing,
     get_delete_project_task,
@@ -145,7 +146,7 @@ from app.domain.entities.collaboration import ProjectTask
 
 router = APIRouter(tags=["collaboration"])
 
-_AI_GENERATED_INVOICES: list[AiGeneratedInvoiceDto] = []
+_AI_GENERATED_INVOICES: dict[str, list[AiGeneratedInvoiceDto]] = {}
 _SECURITY_SESSIONS: dict[str, ScreenSecurityStatusResponse] = {}
 _WEATHER_CACHE: dict[str, tuple[datetime, dict]] = {}
 
@@ -422,6 +423,37 @@ async def _scoped_project_ids_for_actor(
     return list(await session.scalars(select(ProjectModel.id).where(or_(*conds))))
 
 
+async def _assert_project_access(
+    session: AsyncSession,
+    actor: Any,
+    project_id: str,
+    *,
+    require_manage: bool = False,
+) -> ProjectModel:
+    """Enforce strict multi-tenant project isolation across creators, coordinators, and clients."""
+    proj = await session.get(ProjectModel, project_id)
+    if proj is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if actor.role is UserRole.ADMIN:
+        return proj
+    uid = str(actor.id)
+    if actor.role is UserRole.CUSTOMER:
+        if require_manage or proj.customer_id != uid:
+            raise HTTPException(status_code=403, detail="You do not have access to this project.")
+        return proj
+    if proj.creator_id == uid:
+        return proj
+    is_member = await session.scalar(
+        select(ProjectMemberModel.project_id).where(
+            ProjectMemberModel.project_id == project_id,
+            ProjectMemberModel.user_id == uid,
+        )
+    )
+    if is_member is not None:
+        return proj
+    raise HTTPException(status_code=403, detail="You do not have access to this project.")
+
+
 async def _load_live_new_clients(
     session: AsyncSession, actor: Any | None = None, project_ids: list[str] | None = None
 ) -> list[NewClientNotificationDto]:
@@ -548,8 +580,11 @@ async def _load_live_referrals(
     )
 
 
-def _generate_ai_invoice(req: AiGenerateInvoiceRequest) -> AiGeneratedInvoiceDto:
-    next_num = 43 + len(_AI_GENERATED_INVOICES)
+def _generate_ai_invoice(
+    req: AiGenerateInvoiceRequest, creator_id: str
+) -> AiGeneratedInvoiceDto:
+    existing = _AI_GENERATED_INVOICES.setdefault(creator_id, [])
+    next_num = 43 + len(existing)
     inv_id = f"INV-2025-0{next_num}"
     base_amt = round(req.amount * 0.7)
     post_amt = req.amount - base_amt
@@ -605,7 +640,7 @@ def _generate_ai_invoice(req: AiGenerateInvoiceRequest) -> AiGeneratedInvoiceDto
         generated_by_ai=True,
         line_items=items,
     )
-    _AI_GENERATED_INVOICES.insert(0, invoice)
+    existing.insert(0, invoice)
     return invoice
 
 
@@ -868,11 +903,7 @@ async def get_project_logistics(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ProjectLogisticsResponse:
-    proj = await session.get(ProjectModel, project_id)
-    if proj is None:
-        raise HTTPException(status_code=404, detail="Project not found.")
-    if actor.role is UserRole.CUSTOMER and proj.customer_id != str(actor.id):
-        raise HTTPException(status_code=403, detail="You do not have access to this project.")
+    proj = await _assert_project_access(session, actor, project_id)
     client_name = "Studio Client"
     if proj.customer_id:
         cust = await session.get(UserModel, proj.customer_id)
@@ -1276,7 +1307,7 @@ async def chat_my_briefing(
 async def list_ai_generated_invoices(
     actor: CurrentActiveUserDep,
 ) -> list[AiGeneratedInvoiceDto]:
-    return _AI_GENERATED_INVOICES
+    return list(_AI_GENERATED_INVOICES.get(str(actor.id), []))
 
 
 @router.post(
@@ -1288,7 +1319,7 @@ async def create_ai_generated_invoice(
     body: AiGenerateInvoiceRequest,
     actor: CurrentActiveUserDep,
 ) -> AiGeneratedInvoiceDto:
-    return _generate_ai_invoice(body)
+    return _generate_ai_invoice(body, str(actor.id))
 
 
 @router.get("/creators/me/referrals", response_model=CreatorReferralSummaryDto)
@@ -1666,9 +1697,7 @@ async def send_direct_message(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> DirectMessageItemDto:
-    proj = await session.get(ProjectModel, project_id)
-    if actor.role is UserRole.CUSTOMER and proj is not None and proj.customer_id != str(actor.id):
-        raise HTTPException(status_code=403, detail="You do not have access to this conversation.")
+    proj = await _assert_project_access(session, actor, project_id)
 
     customer_id: str | None = proj.customer_id if proj else (str(actor.id) if actor.role is UserRole.CUSTOMER else None)
     customer_name = ""
@@ -1712,15 +1741,6 @@ async def send_direct_message(
             if owner_id
             else None
         )
-        if auto_row is None and not owner_id:
-            # Fallback for unassigned projects: check if any admin enabled auto-reply
-            auto_row = await session.scalar(
-                select(MessageAutoReplySettingModel).where(
-                    MessageAutoReplySettingModel.enabled.is_(True)
-                )
-            )
-            if auto_row is not None:
-                owner_id = auto_row.user_id
 
         if auto_row is not None and auto_row.enabled and owner_id:
             try:
@@ -1810,6 +1830,7 @@ async def mark_thread_read(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> None:
+    await _assert_project_access(session, actor, project_id)
     rows = list(
         await session.scalars(
             select(DirectMessageModel).where(DirectMessageModel.project_id == project_id)
@@ -2127,8 +2148,39 @@ async def get_community_feed(
 async def get_community_followers(
     session: Annotated[AsyncSession, Depends(get_session)],
     storage: OptionalStorageDep = None,
+    creator_id: str | None = None,
+    caller: OptionalUserDep = None,
 ) -> CommunityFollowersResponse:
-    """Public/profile followers list ONLY — outgoing following list is never returned."""
+    """Public/profile followers list ONLY — scoped to the requested or signed-in creator."""
+    target_creator_id = creator_id or (
+        str(caller.id) if caller is not None and caller.role is UserRole.CREATOR else None
+    )
+    if target_creator_id:
+        follower_rows = list(
+            await session.scalars(
+                select(CommunityFollowerModel)
+                .where(CommunityFollowerModel.creator_id == target_creator_id)
+                .order_by(CommunityFollowerModel.created_at.desc())
+            )
+        )
+        followers = [
+            CommunityFollowerDto(
+                id=f.id,
+                name=f.name,
+                handle=f.handle,
+                role="client" if f.role == "client" else "creator",
+                specialization=f.specialization,
+                avatar=f.avatar,
+                followed_at=_format_relative_time(f.created_at, f.followed_at),
+                followed_at_iso=_to_iso(f.created_at),
+                auto_followed_via_like=f.auto_followed_via_like,
+            )
+            for f in follower_rows
+        ]
+        return CommunityFollowersResponse(
+            followers=followers,
+            followers_count=len(followers),
+        )
     feed = await _load_community_feed(session, storage)
     return CommunityFollowersResponse(
         followers=feed.followers,
@@ -2546,12 +2598,13 @@ async def share_completed_job_to_community(
     avatar_url = await _resolve_avatar(actor.avatar_key, storage)
 
     resolved_media_refs: list[str] = list(body.media_urls or [])
+    if body.project_id:
+        await _assert_project_access(session, actor, body.project_id, require_manage=True)
     if body.asset_ids:
-        selected_assets = list(
-            await session.scalars(
-                select(AssetModel).where(AssetModel.id.in_(body.asset_ids))
-            )
-        )
+        asset_stmt = select(AssetModel).where(AssetModel.id.in_(body.asset_ids))
+        if body.project_id:
+            asset_stmt = asset_stmt.where(AssetModel.project_id == body.project_id)
+        selected_assets = list(await session.scalars(asset_stmt))
         assets_by_id = {a.id: a for a in selected_assets}
         for aid in body.asset_ids:
             asset = assets_by_id.get(aid)
@@ -2744,11 +2797,10 @@ async def list_creator_team_members(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[StudioTeamMemberDto]:
-    rows = list(
-        await session.scalars(
-            select(StudioTeamMemberModel).order_by(StudioTeamMemberModel.created_at.desc())
-        )
-    )
+    stmt = select(StudioTeamMemberModel).order_by(StudioTeamMemberModel.created_at.desc())
+    if actor.role is not UserRole.ADMIN:
+        stmt = stmt.where(StudioTeamMemberModel.owner_id == str(actor.id))
+    rows = list(await session.scalars(stmt))
     return [_team_row_to_dto(r) for r in rows]
 
 
@@ -2805,6 +2857,8 @@ async def update_creator_team_member(
     row = await session.get(StudioTeamMemberModel, member_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Team member not found")
+    if actor.role is not UserRole.ADMIN and row.owner_id != str(actor.id):
+        raise HTTPException(status_code=403, detail="You do not have access to this team member.")
     if body.role is not None:
         row.role = body.role
     if body.status is not None:
@@ -2891,7 +2945,19 @@ async def list_all_project_settings(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[ProjectSettingsDto]:
-    rows = list(await session.scalars(select(ProjectSettingsModel)))
+    scoped_ids = await _scoped_project_ids_for_actor(session, actor)
+    if scoped_ids is None:
+        rows = list(await session.scalars(select(ProjectSettingsModel)))
+    elif scoped_ids:
+        rows = list(
+            await session.scalars(
+                select(ProjectSettingsModel).where(
+                    ProjectSettingsModel.project_id.in_(scoped_ids)
+                )
+            )
+        )
+    else:
+        rows = []
     return [_project_settings_to_dto(r) for r in rows]
 
 
@@ -2916,6 +2982,7 @@ async def upsert_project_settings(
     actor: CurrentActiveUserDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> ProjectSettingsDto:
+    await _assert_project_access(session, actor, project_id, require_manage=True)
     now = datetime.now(timezone.utc)
     row = await session.get(ProjectSettingsModel, project_id)
     prev_disable_screenshots = bool(row.disable_screenshots) if row is not None else False
@@ -2966,6 +3033,7 @@ async def update_project_team_assignments(
     """Assign team members to a project and/or specific project statuses/stages."""
     if actor.role is UserRole.CUSTOMER:
         raise HTTPException(status_code=403, detail="Only studio creators or admins can assign team members.")
+    await _assert_project_access(session, actor, project_id, require_manage=True)
     has_stage_level_permissions = any(
         bool(a.stages) and "all" not in a.stages for a in body.team_assignments
     )
@@ -3054,8 +3122,8 @@ async def update_project_gallery_design(
 ) -> GalleryDesignDto:
     if actor.role is UserRole.CUSTOMER:
         raise HTTPException(status_code=403, detail="Only studio creators or admins can edit gallery design.")
+    proj = await _assert_project_access(session, actor, project_id, require_manage=True)
     now = datetime.now(timezone.utc)
-    proj = await session.get(ProjectModel, project_id)
     row = await session.get(ProjectSettingsModel, project_id)
     if row is None:
         row = ProjectSettingsModel(
@@ -3088,9 +3156,7 @@ async def send_gallery_to_client(
     if actor.role is UserRole.CUSTOMER:
         raise HTTPException(status_code=403, detail="Only studio creators or admins can send galleries.")
 
-    proj = await session.get(ProjectModel, str(project_id))
-    if proj is None:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    proj = await _assert_project_access(session, actor, str(project_id), require_manage=True)
 
     now = datetime.now(timezone.utc)
     released_count = 0

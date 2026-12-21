@@ -58,6 +58,7 @@ from app.application.use_cases.enquiries.schedule_consultation import (
 from app.application.use_cases.enquiries.triage_enquiries import TriageEnquiries
 from app.application.use_cases.enquiries.update_enquiry import UpdateEnquiry
 from app.core.config import get_settings
+from app.core.exceptions import PermissionDeniedError
 from app.domain.entities.enquiry import Enquiry, EnquiryStatus
 from app.domain.entities.user import User, UserRole
 
@@ -318,14 +319,23 @@ async def convert_enquiry(
 creator_router = APIRouter(prefix="/creators/me/enquiries", tags=["creator: enquiries"])
 
 
+def _assert_creator_owns_enquiry(enquiry: Enquiry, actor: User) -> None:
+    if actor.role is UserRole.CREATOR and enquiry.assigned_to != actor.id:
+        raise PermissionDeniedError("You do not have access to this enquiry.")
+
+
 @creator_router.get("/availability", response_model=AvailabilityResponse)
 async def creator_availability(
-    _staff: CurrentStaffDep,
+    actor: CurrentStaffDep,
     listing: ListAvailabilityDep,
     start: datetime,
     end: datetime,
 ) -> AvailabilityResponse:
-    slots = await listing.execute(start=start, end=end)
+    slots = await listing.execute(
+        start=start,
+        end=end,
+        assigned_to=actor.id if actor.role is UserRole.CREATOR else None,
+    )
     return AvailabilityResponse(
         start=start,
         end=end,
@@ -347,7 +357,7 @@ async def creator_availability(
 
 @creator_router.get("", response_model=Page[AdminEnquiryResponse])
 async def creator_list_enquiries(
-    _staff: CurrentStaffDep,
+    actor: CurrentStaffDep,
     page: PaginationDep,
     use_case: Annotated[ListEnquiries, Depends(get_list_enquiries)],
     users: UserRepoDep,
@@ -355,11 +365,12 @@ async def creator_list_enquiries(
     assigned_to: UUID | None = Query(default=None),
     q: str | None = Query(default=None, max_length=255),
 ) -> Page[AdminEnquiryResponse]:
+    scoped_assigned_to = actor.id if actor.role is UserRole.CREATOR else assigned_to
     result = await use_case.execute(
         limit=page.limit,
         offset=page.offset,
         status=status_filter,
-        assigned_to=assigned_to,
+        assigned_to=scoped_assigned_to,
         search=q,
     )
     names = await _names_for(users, *result.items)
@@ -403,11 +414,12 @@ async def creator_triage(
 @creator_router.get("/{enquiry_id}", response_model=AdminEnquiryDetailResponse)
 async def creator_get_enquiry(
     enquiry_id: UUID,
-    _staff: CurrentStaffDep,
+    actor: CurrentStaffDep,
     use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
     users: UserRepoDep,
 ) -> AdminEnquiryDetailResponse:
     detail = await use_case.execute(enquiry_id)
+    _assert_creator_owns_enquiry(detail.enquiry, actor)
     names = await _names_for(users, detail.enquiry)
     return AdminEnquiryDetailResponse(
         **_to_response(detail.enquiry, names).model_dump(),
@@ -438,12 +450,16 @@ async def creator_update_enquiry(
     enquiry_id: UUID,
     body: EnquiryUpdateRequest,
     actor: CurrentStaffDep,
+    get_use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
     use_case: Annotated[UpdateEnquiry, Depends(get_update_enquiry)],
     users: UserRepoDep,
 ) -> AdminEnquiryResponse:
-    enquiry = await use_case.execute(
-        enquiry_id, actor, **body.model_dump(exclude_unset=True)
-    )
+    detail = await get_use_case.execute(enquiry_id)
+    _assert_creator_owns_enquiry(detail.enquiry, actor)
+    updates = body.model_dump(exclude_unset=True)
+    if actor.role is UserRole.CREATOR and "assigned_to" in updates:
+        updates["assigned_to"] = actor.id
+    enquiry = await use_case.execute(enquiry_id, actor, **updates)
     return _to_response(enquiry, await _names_for(users, enquiry))
 
 
@@ -456,8 +472,11 @@ async def creator_add_note(
     enquiry_id: UUID,
     body: NoteRequest,
     actor: CurrentStaffDep,
+    get_use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
     use_case: Annotated[AddEnquiryNote, Depends(get_add_enquiry_note)],
 ) -> EnquiryEventResponse:
+    detail = await get_use_case.execute(enquiry_id)
+    _assert_creator_owns_enquiry(detail.enquiry, actor)
     event = await use_case.execute(enquiry_id, actor, body.body)
     return EnquiryEventResponse.model_validate(event, from_attributes=True)
 
@@ -471,8 +490,11 @@ async def creator_schedule_consultation(
     enquiry_id: UUID,
     body: ConsultationRequest,
     actor: CurrentStaffDep,
+    get_use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
     use_case: Annotated[ScheduleConsultation, Depends(get_schedule_consultation)],
 ) -> ConsultationResponse:
+    detail = await get_use_case.execute(enquiry_id)
+    _assert_creator_owns_enquiry(detail.enquiry, actor)
     consultation = await use_case.execute(
         enquiry_id, actor, body.scheduled_at, body.duration_minutes, body.meeting_url
     )
@@ -488,8 +510,11 @@ async def creator_confirm_consultation(
     consultation_id: UUID,
     body: ConfirmConsultationRequest,
     actor: CurrentStaffDep,
+    get_use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
     use_case: Annotated[ConfirmConsultation, Depends(get_confirm_consultation)],
 ) -> ConsultationResponse:
+    detail = await get_use_case.execute(enquiry_id)
+    _assert_creator_owns_enquiry(detail.enquiry, actor)
     consultation = await use_case.execute(
         enquiry_id,
         consultation_id,
@@ -510,8 +535,11 @@ async def creator_convert_enquiry(
     enquiry_id: UUID,
     body: ConvertRequest,
     actor: CurrentStaffDep,
+    get_use_case: Annotated[GetEnquiry, Depends(get_get_enquiry)],
     use_case: Annotated[ConvertEnquiry, Depends(get_convert_enquiry)],
 ) -> ConversionResponse:
+    detail = await get_use_case.execute(enquiry_id)
+    _assert_creator_owns_enquiry(detail.enquiry, actor)
     result = await use_case.execute(enquiry_id, actor, **body.model_dump())
     return ConversionResponse(
         project_id=result.project.id,

@@ -30,7 +30,11 @@ class EnquiryRepository(ABC):
 
     @abstractmethod
     async def list_open_by_event_date(
-        self, *, limit: int = 50, offset: int = 0
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        assigned_to: UUID | None = None,
     ) -> list[Enquiry]:
         """Open leads, soonest event first, for the console's triage table.
 
@@ -47,7 +51,7 @@ class EnquiryRepository(ABC):
         """
 
     @abstractmethod
-    async def count_open(self) -> int:
+    async def count_open(self, *, assigned_to: UUID | None = None) -> int:
         """How many open leads there are in total, so a table showing the first
         fifty can say what it is not showing."""
 

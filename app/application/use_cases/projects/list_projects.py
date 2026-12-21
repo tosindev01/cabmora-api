@@ -46,8 +46,12 @@ class ListProjects:
         # with their own id rather than rejected: asking about a colleague is
         # not an attack, and answering with their own list is both safe and
         # the only honest answer to "which of these may I see".
-        if actor.role is UserRole.COORDINATOR:
+        # Scope strictly per creator and coordinator so Creator B can never see
+        # Creator A's projects or unassigned projects.
+        if actor.role in (UserRole.COORDINATOR, UserRole.CREATOR):
             access_for = actor.id
+            if actor.role is UserRole.CREATOR:
+                creator_id = None
 
         items = await self._projects.list_all(
             limit=limit, offset=offset, stage=stage,

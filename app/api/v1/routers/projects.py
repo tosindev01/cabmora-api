@@ -14,8 +14,13 @@ from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.infrastructure.database import get_session
+from app.infrastructure.models.enquiry import EnquiryModel
+from app.infrastructure.models.project import ProjectMemberModel, ProjectModel
 
 from app.api.deps import (
     CurrentActiveUserDep,
@@ -403,10 +408,45 @@ async def approve_project(
 
 @creator_router.get("/customers", response_model=list[CustomerOptionResponse])
 async def creator_list_customers(
-    _actor: CurrentStaffDep,
+    actor: CurrentStaffDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
     users: UserRepoDep = None,  # type: ignore[assignment]
 ) -> list[CustomerOptionResponse]:
-    """Registered customer accounts the creator can attach to a new project."""
+    """Registered customer accounts this creator has worked with (never another creator's clients)."""
+    if actor.role is UserRole.CREATOR:
+        uid = str(actor.id)
+        member_project_ids = list(
+            await session.scalars(
+                select(ProjectMemberModel.project_id).where(ProjectMemberModel.user_id == uid)
+            )
+        )
+        proj_conds = [ProjectModel.creator_id == uid]
+        if member_project_ids:
+            proj_conds.append(ProjectModel.id.in_(member_project_ids))
+        proj_customer_ids = set(
+            await session.scalars(
+                select(ProjectModel.customer_id).where(
+                    or_(*proj_conds), ProjectModel.customer_id.is_not(None)
+                )
+            )
+        )
+        enq_customer_ids = set(
+            await session.scalars(
+                select(EnquiryModel.customer_id).where(
+                    EnquiryModel.assigned_to == uid, EnquiryModel.customer_id.is_not(None)
+                )
+            )
+        )
+        allowed_ids = {UUID(cid) for cid in (proj_customer_ids | enq_customer_ids) if cid}
+        if not allowed_ids:
+            return []
+        matched = await users.get_many(allowed_ids)
+        return [
+            CustomerOptionResponse(id=u.id, full_name=u.full_name, email=u.email)
+            for u in matched.values()
+            if u.role is UserRole.CUSTOMER
+        ]
+
     customers = await users.list_all(limit=100, offset=0, role=UserRole.CUSTOMER)
     return [
         CustomerOptionResponse(id=u.id, full_name=u.full_name, email=u.email)
@@ -422,7 +462,7 @@ async def creator_create_project(
     users: UserRepoDep = None,  # type: ignore[assignment]
 ) -> ProjectResponse:
     payload = body.model_dump()
-    if actor.role is UserRole.CREATOR and payload.get("creator_id") is None:
+    if actor.role is UserRole.CREATOR:
         payload["creator_id"] = actor.id
     project = await use_case.execute(actor_id=actor.id, **payload)
     return _to_response(project, await _names_for(users, project))

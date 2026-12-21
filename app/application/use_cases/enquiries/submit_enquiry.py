@@ -50,6 +50,7 @@ class SubmitEnquiry:
         event_date: datetime | None = None,
         preferred_slot: datetime | None = None,
         customer_id: UUID | None = None,
+        assigned_to: UUID | None = None,
     ) -> Enquiry:
         # `customer_id` is set when a signed-in client submits this, and is
         # the difference between "a second shoot for Mary Watson" and "a
@@ -69,6 +70,7 @@ class SubmitEnquiry:
             whatsapp=whatsapp,
             event_date=event_date,
             customer_id=customer_id,
+            assigned_to=assigned_to,
         )
         saved = await self._enquiries.add(
             enquiry,

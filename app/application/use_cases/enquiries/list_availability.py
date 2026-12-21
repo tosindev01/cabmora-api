@@ -38,7 +38,13 @@ class ListAvailability:
     def __init__(self, enquiries: EnquiryRepository) -> None:
         self._enquiries = enquiries
 
-    async def execute(self, *, start: datetime, end: datetime) -> list[BookedSlot]:
+    async def execute(
+        self,
+        *,
+        start: datetime,
+        end: datetime,
+        assigned_to: UUID | None = None,
+    ) -> list[BookedSlot]:
         if end <= start:
             raise ValidationError("The window must end after it starts.")
         if end - start > timedelta(days=MAX_WINDOW_DAYS):
@@ -53,14 +59,18 @@ class ListAvailability:
         # One lookup per enquiry, not per consultation: a client who rebooked
         # three times is one enquiry.
         slots: list[BookedSlot] = []
-        seen: dict[UUID, tuple[str, str]] = {}
+        seen: dict[UUID, tuple[str, str, UUID | None]] = {}
         for consultation in booked:
             if consultation.enquiry_id not in seen:
                 enquiry = await self._enquiries.get_by_id(consultation.enquiry_id)
                 seen[consultation.enquiry_id] = (
-                    (enquiry.full_name, enquiry.event_type) if enquiry else ("Unknown", "")
+                    (enquiry.full_name, enquiry.event_type, enquiry.assigned_to)
+                    if enquiry
+                    else ("Unknown", "", None)
                 )
-            name, event_type = seen[consultation.enquiry_id]
+            name, event_type, owner_id = seen[consultation.enquiry_id]
+            if assigned_to is not None and owner_id != assigned_to:
+                continue
             slots.append(
                 BookedSlot(
                     consultation=consultation,

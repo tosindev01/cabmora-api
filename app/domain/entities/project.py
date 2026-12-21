@@ -358,8 +358,6 @@ class Project:
         # to promote the person it belongs to.
         if user.role is UserRole.CUSTOMER:
             return False
-        if user.role is UserRole.CREATOR and self.creator_id is None:
-            return True
         return user.id == self.creator_id or user.id in self.member_ids
 
     def is_visible_to(self, user: User) -> bool:

@@ -118,11 +118,18 @@ class SqlAlchemyEnquiryRepository(EnquiryRepository):
         return [m.to_entity() for m in result.scalars().all()]
 
     async def list_open_by_event_date(
-        self, *, limit: int = 50, offset: int = 0
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        assigned_to: UUID | None = None,
     ) -> list[Enquiry]:
+        clauses = [EnquiryModel.status.in_(_OPEN)]
+        if assigned_to is not None:
+            clauses.append(EnquiryModel.assigned_to == str(assigned_to))
         stmt = (
             select(EnquiryModel)
-            .where(EnquiryModel.status.in_(_OPEN))
+            .where(*clauses)
             # `nullslast` explicitly. Postgres sorts NULLs last on ASC and
             # SQLite sorts them first, so leaving it to the default would put
             # every undated enquiry at the top of the urgency table on the
@@ -142,11 +149,14 @@ class SqlAlchemyEnquiryRepository(EnquiryRepository):
         result = await self._session.execute(stmt)
         return [m.to_entity() for m in result.scalars().all()]
 
-    async def count_open(self) -> int:
+    async def count_open(self, *, assigned_to: UUID | None = None) -> int:
+        clauses = [EnquiryModel.status.in_(_OPEN)]
+        if assigned_to is not None:
+            clauses.append(EnquiryModel.assigned_to == str(assigned_to))
         stmt = (
             select(func.count())
             .select_from(EnquiryModel)
-            .where(EnquiryModel.status.in_(_OPEN))
+            .where(*clauses)
         )
         return (await self._session.execute(stmt)).scalar_one()
 
