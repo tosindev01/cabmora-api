@@ -4,6 +4,7 @@ import json
 import math
 import re
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 from uuid import UUID, uuid4
 
 import httpx
@@ -31,6 +32,7 @@ from app.api.deps import (
 from app.application.use_cases.sharing.manage_shares import ManageGalleryShares
 from app.infrastructure.models.asset import AssetModel
 from app.infrastructure.media.video_transcoder import (
+    ffmpeg_available,
     is_video_filename,
     transcode_bytes_to_web_mp4,
 )
@@ -1895,27 +1897,186 @@ async def _resolve_avatar(avatar_key: str | None, storage: MediaStorage | None) 
         return ""
 
 
+_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v", ".ogg", ".ogv", ".mkv", ".avi", ".3gp"}
+_NON_WEB_IMAGE_EXTS = {".heic", ".heif", ".cr2", ".nef", ".arw", ".dng", ".raw", ".tif", ".tiff"}
+
+
+def _extract_ext_from_key_or_frag(key: str, frag: str) -> str:
+    if frag:
+        m = re.search(r"ext=(\.?[a-z0-9]+)", frag.lower())
+        if m:
+            raw_ext = m.group(1)
+            return raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
+    lower = key.lower()
+    if "." in lower.rsplit("/", 1)[-1]:
+        return "." + lower.rsplit(".", 1)[-1]
+    return ""
+
+
+def _inline_content_type_for_ext(ext: str) -> str | None:
+    ext = (ext or "").lower()
+    if ext in {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".3gp"}:
+        return "video/mp4"
+    if ext == ".webm":
+        return "video/webm"
+    if ext in {".ogg", ".ogv"}:
+        return "video/ogg"
+    if ext in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    if ext == ".png":
+        return "image/png"
+    if ext == ".webp":
+        return "image/webp"
+    if ext == ".gif":
+        return "image/gif"
+    return None
+
+
+def _extract_storage_key_from_legacy_url(raw: str) -> tuple[str | None, str]:
+    """Extract (storage_key, fragment) from `storage://...` or legacy `/api/v1/media/...` URLs."""
+    item = (raw or "").strip()
+    if not item:
+        return None, ""
+    if item.startswith("storage://"):
+        key_with_frag = item[len("storage://") :]
+        key, _, frag = key_with_frag.partition("#")
+        return (key.strip() or None), frag.strip()
+    # Recover expired or legacy presigned local-media links so they re-sign cleanly
+    marker = "/api/v1/media/"
+    idx = item.find(marker)
+    if idx != -1:
+        after = item[idx + len(marker) :]
+        before_frag, _, frag = after.partition("#")
+        path_only, _, _ = before_frag.partition("?")
+        decoded = unquote(path_only).strip("/")
+        if decoded:
+            return decoded, frag.strip()
+    return None, ""
+
+
+async def _ensure_web_playable_video_key(
+    key: str,
+    ext: str,
+    storage: MediaStorage,
+) -> tuple[str, str]:
+    """Ensure non-MP4 or legacy community/asset videos resolve to a web-playable H.264 MP4."""
+    lower_ext = (ext or "").lower()
+    if lower_ext not in _VIDEO_EXTS or lower_ext == ".webm":
+        return key, lower_ext
+
+    # Already a transcoded web sibling
+    if key.endswith(".web.mp4"):
+        return key, ".mp4"
+
+    # For non-MP4 containers (.mov, .mkv, .avi, .3gp, .m4v), prefer or lazily build a `.web.mp4` sibling
+    if lower_ext != ".mp4":
+        web_key = f"{key}.web.mp4"
+        if await storage.exists(key=web_key) is not None:
+            return web_key, ".mp4"
+        if ffmpeg_available():
+            try:
+                size = await storage.exists(key=key)
+                if size is not None and 0 < size <= 150 * 1024 * 1024:
+                    raw_bytes = await storage.read(key=key)
+                    mp4_bytes = await transcode_bytes_to_web_mp4(
+                        raw_bytes,
+                        source_filename=f"video{lower_ext}",
+                        timeout_seconds=90,
+                    )
+                    if mp4_bytes:
+                        await storage.write(
+                            key=web_key,
+                            data=mp4_bytes,
+                            content_type="video/mp4",
+                        )
+                        return web_key, ".mp4"
+            except Exception:
+                pass
+    return key, lower_ext
+
+
 async def _resolve_stored_media_urls(
     raw_urls: list[str],
     storage: MediaStorage | None,
+    session: AsyncSession | None = None,
 ) -> list[str]:
-    """Re-presign persistent `storage://...` media refs so community photos/videos never expire."""
+    """Re-presign persistent `storage://...` & legacy media refs so community photos/videos always load."""
+    # Pre-fetch any derived `preview` renditions for `assets/.../<hash>` references
+    preview_by_orig_hash: dict[str, tuple[str, str]] = {}
+    if session is not None and storage is not None:
+        asset_hashes: set[str] = set()
+        for raw in raw_urls:
+            key, _ = _extract_storage_key_from_legacy_url(raw)
+            if key and key.startswith("assets/"):
+                parts = key.split("/")
+                if len(parts) == 4 and len(parts[3]) >= 16:
+                    asset_hashes.add(parts[3])
+        if asset_hashes:
+            orig_rows = list(
+                await session.scalars(
+                    select(AssetModel).where(
+                        AssetModel.content_hash.in_(asset_hashes),
+                        AssetModel.kind == "original",
+                    )
+                )
+            )
+            if orig_rows:
+                orig_ids = [r.id for r in orig_rows]
+                hash_by_orig_id = {r.id: r.content_hash for r in orig_rows}
+                prev_rows = list(
+                    await session.scalars(
+                        select(AssetModel).where(
+                            AssetModel.derived_from.in_(orig_ids),
+                            AssetModel.kind == "preview",
+                        )
+                    )
+                )
+                for pr in prev_rows:
+                    if not pr.derived_from or len(pr.content_hash) < 4:
+                        continue
+                    orig_h = hash_by_orig_id.get(pr.derived_from)
+                    if not orig_h:
+                        continue
+                    pfname = (pr.filename or "").lower()
+                    pext = f".{pfname.rsplit('.', 1)[-1]}" if "." in pfname else ""
+                    pkey = f"assets/{pr.content_hash[:2]}/{pr.content_hash[2:4]}/{pr.content_hash}"
+                    preview_by_orig_hash[orig_h] = (pkey, pext)
+
     resolved: list[str] = []
+    seen_keys: set[str] = set()
     for raw in raw_urls:
         item = (raw or "").strip()
         if not item:
             continue
-        if item.startswith("storage://"):
-            key_with_frag = item[len("storage://") :]
-            key, _, frag = key_with_frag.partition("#")
-            if storage is None or not key:
+        key, frag = _extract_storage_key_from_legacy_url(item)
+        if key is not None:
+            if storage is None:
                 continue
+            ext = _extract_ext_from_key_or_frag(key, frag)
+            # Upgrade original asset videos (and non-web RAW/HEIC images) to their browser-playable preview
+            if key.startswith("assets/"):
+                parts = key.split("/")
+                if len(parts) == 4 and parts[3] in preview_by_orig_hash:
+                    pkey, pext = preview_by_orig_hash[parts[3]]
+                    if ext in _VIDEO_EXTS or pext in _VIDEO_EXTS or ext in _NON_WEB_IMAGE_EXTS:
+                        if await storage.exists(key=pkey) is not None:
+                            key = pkey
+                            ext = pext or ext
             try:
                 if await storage.exists(key=key) is None:
                     continue
-                url = await storage.presign_download(key=key, expires_in=14400)
+                key, ext = await _ensure_web_playable_video_key(key, ext, storage)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                ct = _inline_content_type_for_ext(ext)
+                url = await storage.presign_download(
+                    key=key,
+                    expires_in=14400,
+                    content_type=ct,
+                )
                 if url:
-                    resolved.append(f"{url}#{frag}" if frag else url)
+                    resolved.append(f"{url}#ext={ext}" if ext else url)
             except Exception:
                 continue
         else:
@@ -1929,7 +2090,7 @@ async def _resolve_project_preview_urls(
     storage: MediaStorage | None,
     per_project_limit: int = 4,
 ) -> dict[str, list[str]]:
-    """Dynamically presign up to N existing project photo & video URLs for posts lacking stored media."""
+    """Dynamically presign up to N existing project photo & video URLs, preferring web previews."""
     if not project_ids or storage is None:
         return {}
     rows = list(
@@ -1942,37 +2103,62 @@ async def _resolve_project_preview_urls(
             .order_by(AssetModel.created_at.asc())
         )
     )
-    by_proj_items: dict[str, list[tuple[str, str]]] = {}
-    seen_hashes: dict[str, set[str]] = {}
+    # Group by original asset id so we deduplicate and prefer `preview` for videos / RAW / HEIC
+    grouped: dict[str, dict[str, dict[str, AssetModel]]] = {}
+    order_by_proj: dict[str, list[str]] = {}
     for row in rows:
         fname = (row.filename or "").lower()
         if fname.endswith((".pdf", ".zip", ".rar", ".doc", ".docx", ".txt")):
             continue
-        seen = seen_hashes.setdefault(row.project_id, set())
-        if row.content_hash not in seen:
-            seen.add(row.content_hash)
-            ext = ""
-            if "." in fname:
-                ext = "." + fname.rsplit(".", 1)[-1]
-            by_proj_items.setdefault(row.project_id, []).append((row.content_hash, ext))
+        root_id = str(row.derived_from or row.id)
+        proj_groups = grouped.setdefault(row.project_id, {})
+        if root_id not in proj_groups:
+            proj_groups[root_id] = {}
+            order_by_proj.setdefault(row.project_id, []).append(root_id)
+        proj_groups[root_id][row.kind] = row
 
     resolved: dict[str, list[str]] = {}
-    for proj_id, items in by_proj_items.items():
+    for proj_id, root_ids in order_by_proj.items():
         urls: list[str] = []
-        for h, ext in items:
+        seen_hashes: set[str] = set()
+        for root_id in root_ids:
             if len(urls) >= per_project_limit:
                 break
-            if len(h) < 4:
-                continue
-            key = f"assets/{h[:2]}/{h[2:4]}/{h}"
-            try:
-                if await storage.exists(key=key) is None:
+            pair = grouped[proj_id][root_id]
+            orig = pair.get("original")
+            prev = pair.get("preview")
+            orig_fname = (orig.filename if orig else prev.filename if prev else "").lower()
+            orig_ext = f".{orig_fname.rsplit('.', 1)[-1]}" if "." in orig_fname else ""
+            # Prefer transcoded preview for videos and non-web photo formats; otherwise preview or original
+            candidates: list[AssetModel] = []
+            if prev is not None and (orig_ext in _VIDEO_EXTS or orig_ext in _NON_WEB_IMAGE_EXTS):
+                candidates = [c for c in (prev, orig) if c is not None]
+            else:
+                candidates = [c for c in (orig, prev) if c is not None]
+
+            for cand in candidates:
+                h = cand.content_hash
+                if len(h) < 4 or h in seen_hashes:
                     continue
-                url = await storage.presign_download(key=key, expires_in=14400)
-                if url:
-                    urls.append(f"{url}#ext={ext}" if ext else url)
-            except Exception:
-                continue
+                key = f"assets/{h[:2]}/{h[2:4]}/{h}"
+                cfname = (cand.filename or "").lower()
+                ext = f".{cfname.rsplit('.', 1)[-1]}" if "." in cfname else orig_ext
+                try:
+                    if await storage.exists(key=key) is None:
+                        continue
+                    key, ext = await _ensure_web_playable_video_key(key, ext, storage)
+                    ct = _inline_content_type_for_ext(ext)
+                    url = await storage.presign_download(
+                        key=key,
+                        expires_in=14400,
+                        content_type=ct,
+                    )
+                    if url:
+                        seen_hashes.add(h)
+                        urls.append(f"{url}#ext={ext}" if ext else url)
+                        break
+                except Exception:
+                    continue
         if urls:
             resolved[proj_id] = urls
     return resolved
@@ -2080,7 +2266,7 @@ async def _load_community_feed(
             raw_media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
         except json.JSONDecodeError:
             raw_media_urls = []
-        media_urls = await _resolve_stored_media_urls(raw_media_urls, storage)
+        media_urls = await _resolve_stored_media_urls(raw_media_urls, storage, session=session)
         if not media_urls and p.project_id in project_media_map:
             media_urls = project_media_map[p.project_id]
         posts.append(
@@ -2301,7 +2487,7 @@ async def _load_community_creator_profile(
             raw_media_urls = json.loads(p.media_urls_json) if p.media_urls_json else []
         except json.JSONDecodeError:
             raw_media_urls = []
-        media_urls = await _resolve_stored_media_urls(raw_media_urls, storage)
+        media_urls = await _resolve_stored_media_urls(raw_media_urls, storage, session=session)
         if not media_urls and p.project_id in project_media_map:
             media_urls = project_media_map[p.project_id]
         posts.append(
@@ -2562,7 +2748,11 @@ async def upload_community_media(
             resolved_ct = "video/mp4"
     key = f"community/{actor.id}/{uuid4().hex}{safe_ext}"
     await storage.write(key=key, data=data, content_type=resolved_ct)
-    preview_url = await storage.presign_download(key=key, expires_in=14400)
+    preview_url = await storage.presign_download(
+        key=key,
+        expires_in=14400,
+        content_type=resolved_ct,
+    )
     frag = f"#ext={safe_ext}"
     return CommunityMediaUploadResponse(
         storage_ref=f"storage://{key}{frag}",

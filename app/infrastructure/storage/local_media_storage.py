@@ -54,7 +54,15 @@ class LocalMediaStorage(MediaStorage):
         ).hexdigest()
 
     def _url(self, path: str, payload: str, expires_in: int) -> str:
-        expires_at = int(time.time()) + expires_in
+        now = int(time.time())
+        # Bucket long-lived read links (30m+) to deterministic 30-minute boundaries
+        # so repeated feed/gallery refreshes return the exact same URL and signature
+        # — preventing browsers from aborting <video> playback and re-fetching images.
+        if expires_in >= 1800:
+            bucket = 1800
+            expires_at = ((now + expires_in + bucket - 1) // bucket) * bucket
+        else:
+            expires_at = now + expires_in
         return (
             f"{self._base_url}/media/{path}"
             f"?expires={expires_at}&signature={self._sign(payload, expires_at)}"
@@ -132,8 +140,14 @@ class LocalMediaStorage(MediaStorage):
         staged.rmdir()
 
     async def presign_download(
-        self, *, key: str, expires_in: int = 300, as_filename: str | None = None
+        self,
+        *,
+        key: str,
+        expires_in: int = 300,
+        as_filename: str | None = None,
+        content_type: str | None = None,
     ) -> str:
+        _ = content_type  # local route sniffs real MIME type from file bytes/key
         if as_filename is None:
             return self._url(quote(key), f"GET:{key}", expires_in)
         # The name goes into the signed payload as well as the query string.

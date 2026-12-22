@@ -65,7 +65,12 @@ class MediaStorage(ABC):
 
     @abstractmethod
     async def presign_download(
-        self, *, key: str, expires_in: int = 300, as_filename: str | None = None
+        self,
+        *,
+        key: str,
+        expires_in: int = 300,
+        as_filename: str | None = None,
+        content_type: str | None = None,
     ) -> str:
         """A URL that serves the object, then expires.
 

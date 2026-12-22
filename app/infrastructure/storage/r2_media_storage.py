@@ -129,7 +129,12 @@ class R2MediaStorage(MediaStorage):
 
     # ── delivery ─────────────────────────────────────────────────────────
     async def presign_download(
-        self, *, key: str, expires_in: int = 300, as_filename: str | None = None
+        self,
+        *,
+        key: str,
+        expires_in: int = 300,
+        as_filename: str | None = None,
+        content_type: str | None = None,
     ) -> str:
         params: dict[str, str] = {"Bucket": self._bucket, "Key": key}
         if as_filename is not None:
@@ -137,6 +142,8 @@ class R2MediaStorage(MediaStorage):
             # fold `response-content-disposition` into the signature, and a
             # tampered copy fails to verify rather than serving inline.
             params["ResponseContentDisposition"] = attachment(as_filename)
+        if content_type:
+            params["ResponseContentType"] = content_type
         return self._client.generate_presigned_url(
             "get_object",
             Params=params,
