@@ -29,6 +29,7 @@ from app.domain.entities.user import User
 from app.domain.repositories.media_repository import MediaRepository
 from app.domain.repositories.project_repository import ProjectRepository
 from app.domain.services.media_storage import MediaStorage
+from app.infrastructure.media.video_transcoder import infer_media_content_type
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ class ConfirmUpload:
                 )
 
         content_hash = content_hash.strip().lower()
+        content_type = infer_media_content_type(filename, content_type)
         blob = StoredObject(
             content_hash=content_hash, byte_size=byte_size, content_type=content_type
         )

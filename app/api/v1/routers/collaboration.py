@@ -30,6 +30,10 @@ from app.api.deps import (
 )
 from app.application.use_cases.sharing.manage_shares import ManageGalleryShares
 from app.infrastructure.models.asset import AssetModel
+from app.infrastructure.media.video_transcoder import (
+    is_video_filename,
+    transcode_bytes_to_web_mp4,
+)
 from app.domain.services.media_storage import MediaStorage
 from app.core.config import get_settings
 from app.domain.entities.user import UserRole
@@ -2478,7 +2482,17 @@ async def upload_community_media(
     content_type = (file.content_type or "").lower()
     fname = file.filename or "upload"
     ext = f".{fname.rsplit('.', 1)[-1].lower()}" if "." in fname else ""
-    is_vid = content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".m4v", ".ogg"}
+    is_vid = content_type.startswith("video/") or ext in {
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".m4v",
+        ".ogg",
+        ".ogv",
+        ".mkv",
+        ".avi",
+        ".3gp",
+    }
     is_img = content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"}
     if not (is_vid or is_img):
         raise HTTPException(
@@ -2495,6 +2509,14 @@ async def upload_community_media(
         )
     safe_ext = ext if ext else (".mp4" if is_vid else ".jpg")
     resolved_ct = content_type or ("video/mp4" if is_vid else "image/jpeg")
+    if is_vid:
+        web_mp4 = await transcode_bytes_to_web_mp4(data, source_filename=fname)
+        if web_mp4:
+            data = web_mp4
+            safe_ext = ".mp4"
+            resolved_ct = "video/mp4"
+        elif resolved_ct == "video/quicktime":
+            resolved_ct = "video/mp4"
     key = f"community/{actor.id}/{uuid4().hex}{safe_ext}"
     await storage.write(key=key, data=data, content_type=resolved_ct)
     preview_url = await storage.presign_download(key=key, expires_in=14400)
@@ -2606,13 +2628,27 @@ async def share_completed_job_to_community(
             asset_stmt = asset_stmt.where(AssetModel.project_id == body.project_id)
         selected_assets = list(await session.scalars(asset_stmt))
         assets_by_id = {a.id: a for a in selected_assets}
+        preview_rows = list(
+            await session.scalars(
+                select(AssetModel).where(
+                    AssetModel.derived_from.in_(body.asset_ids),
+                    AssetModel.kind == "preview",
+                )
+            )
+        )
+        preview_by_original = {p.derived_from: p for p in preview_rows if p.derived_from}
         for aid in body.asset_ids:
             asset = assets_by_id.get(aid)
             if asset is None or len(asset.content_hash) < 4:
                 continue
-            fname = (asset.filename or "").lower()
+            target = (
+                preview_by_original.get(asset.id, asset)
+                if is_video_filename(asset.filename)
+                else asset
+            )
+            fname = (target.filename or asset.filename or "").lower()
             ext = f".{fname.rsplit('.', 1)[-1]}" if "." in fname else ""
-            key = f"assets/{asset.content_hash[:2]}/{asset.content_hash[2:4]}/{asset.content_hash}"
+            key = f"assets/{target.content_hash[:2]}/{target.content_hash[2:4]}/{target.content_hash}"
             ref = f"storage://{key}#ext={ext}" if ext else f"storage://{key}"
             if ref not in resolved_media_refs:
                 resolved_media_refs.append(ref)

@@ -18,9 +18,12 @@ It was the normal path once, and a sweep that silently stopped running meant
 photographs that were uploaded, released, and permanently invisible.
 """
 
+import hashlib
 import logging
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import UUID
 
 from app.domain.entities.asset import (
@@ -35,6 +38,12 @@ from app.domain.repositories.media_repository import MediaRepository
 from app.domain.repositories.project_repository import ProjectRepository
 from app.domain.services.image_processor import ImageProcessor
 from app.domain.services.media_storage import MediaStorage
+from app.infrastructure.media.video_transcoder import (
+    ffmpeg_available,
+    is_video_filename,
+    transcode_file_to_web_mp4,
+)
+from app.infrastructure.storage.local_media_storage import LocalMediaStorage
 
 logger = logging.getLogger(__name__)
 
@@ -126,23 +135,28 @@ class GenerateRenditions:
         if blob is None:
             raise RuntimeError("the stored object is missing")
 
-        if is_video(blob.content_type):
-            # Nothing to make, and nothing to read. Two reasons to return
-            # before touching the bytes: the image library cannot decode a
-            # video and would fail on every attempt until the asset was
-            # abandoned, and `storage.read` pulls the whole file into this
-            # process — fine for a 40 MB photograph, not for a 6 GB film.
-            #
-            # Marked ready all the same. `renditions_ready` is the gallery's
-            # "is there something safe to show", and for a video the answer is
-            # settled the moment it lands: there is one file and the payment
-            # gate decides who gets it. Leaving it false would hold the video
-            # in a queue that will never produce anything.
+        if is_video(blob.content_type) or is_video_filename(original.filename):
+            # Generate a browser-playable H.264/AAC faststart MP4 preview so
+            # iPhone .mov (HEVC), ProRes, 10-bit camera files, and non-faststart
+            # MP4s play smoothly in every browser while keeping the untouched
+            # original for full-resolution downloads.
+            max_transcode_bytes = 500 * 1024 * 1024
+            if ffmpeg_available() and blob.byte_size <= max_transcode_bytes:
+                try:
+                    await self._render_video_preview(original, blob)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[renditions] video transcode skipped for %s (%s): %r",
+                        original.id,
+                        original.filename,
+                        exc,
+                    )
             original.renditions_ready_at = datetime.now(timezone.utc)
             await self._media.update_asset(original)
             logger.info(
-                "[renditions] %s is video (%s) — no renditions to make",
-                original.id, original.filename,
+                "[renditions] %s video ready (%s)",
+                original.id,
+                original.filename,
             )
             return
 
@@ -162,6 +176,62 @@ class GenerateRenditions:
         original.renditions_ready_at = datetime.now(timezone.utc)
         await self._media.update_asset(original)
         logger.info("[renditions] %s ready (%s)", original.id, original.filename)
+
+    async def _render_video_preview(self, original: Asset, blob: StoredObject) -> None:
+        suffix = Path(original.filename or "video.mp4").suffix.lower() or ".mp4"
+        with tempfile.TemporaryDirectory(prefix="cabmora-vid-preview-") as tmpdir:
+            out_path = Path(tmpdir) / "preview.mp4"
+            if isinstance(self._storage, LocalMediaStorage):
+                src_path = self._storage._path(blob.key)
+            else:
+                src_path = Path(tmpdir) / f"source{suffix}"
+                src_path.write_bytes(await self._storage.read(key=blob.key))
+
+            ok = await transcode_file_to_web_mp4(src_path, out_path, timeout_seconds=240)
+            if not ok:
+                return
+            mp4_bytes = out_path.read_bytes()
+
+        digest = hashlib.sha256(mp4_bytes).hexdigest()
+        preview_blob = StoredObject(
+            content_hash=digest,
+            byte_size=len(mp4_bytes),
+            content_type="video/mp4",
+        )
+        if await self._media.get_object(digest) is None or await self._storage.exists(key=preview_blob.key) is None:
+            await self._storage.write(
+                key=preview_blob.key,
+                data=mp4_bytes,
+                content_type="video/mp4",
+            )
+
+        project = await self._projects.get_by_id(original.project_id)
+        account_id = (project.creator_id if project else None) or original.uploaded_by
+        preview_name = f"{Path(original.filename or 'video').stem}.mp4"
+        derived = Asset(
+            project_id=original.project_id,
+            content_hash=digest,
+            kind=AssetKind.PREVIEW,
+            filename=preview_name,
+            uploaded_by=original.uploaded_by,
+            derived_from=original.id,
+            renditions_ready_at=datetime.now(timezone.utc),
+        )
+        await self._media.record_asset(
+            preview_blob,
+            derived,
+            StorageEvent(
+                account_id=account_id,
+                asset_id=derived.id,
+                kind=StorageEventKind.ADDED,
+                byte_size=len(mp4_bytes),
+            ),
+        )
+        logger.info(
+            "[renditions] %s transcoded web MP4 preview (%d bytes)",
+            original.id,
+            len(mp4_bytes),
+        )
 
     async def _store(self, original: Asset, kind, rendition, account_id) -> None:
         import hashlib

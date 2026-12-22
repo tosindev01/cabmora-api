@@ -17,6 +17,7 @@ from app.domain.entities.project import Project
 from app.domain.repositories.invoice_repository import InvoiceRepository
 from app.domain.repositories.media_repository import MediaRepository
 from app.domain.services.media_storage import MediaStorage
+from app.infrastructure.media.video_transcoder import is_video_filename
 
 #: Long enough for an editing/gallery design session or client viewing afternoon
 #: without expiring mid-session while still keeping links time-bounded.
@@ -162,33 +163,39 @@ class AssetLinker:
         unwatermarked original eventually escapes.
         """
         source: Asset | None = None
+        orig_blob = await self._media.get_object(original.content_hash)
+        is_video_asset = (
+            (orig_blob is not None and (orig_blob.content_type or "").startswith("video/"))
+            or is_video_filename(original.filename)
+        )
+
         if manages:
-            # Whoever shot it sees it as it was taken.
-            source = original
+            # For inline browser playback of videos, prefer the H.264 faststart
+            # MP4 preview when available so iPhone .mov HEVC / ProRes play smoothly;
+            # explicit downloads (`as_filename`) always receive the untouched original.
+            if as_filename is None and is_video_asset and preview is not None:
+                source = preview
+            else:
+                source = original
         elif client_may_see(project, original, settled=settled):
-            # Whoever commissioned it sees the watermarked copy until the job
-            # is paid for; after that the project's watermark policy hands
-            # them the file they actually paid for. Videos do not produce a
-            # still preview rendition, so released videos fall back to the
-            # original stream rather than returning an empty URL.
-            if project.hands_over_originals(settled=settled):
+            if is_video_asset:
+                # Inline viewing always prefers the web-playable H.264 MP4 preview;
+                # settled downloads receive the original master.
+                if as_filename is None and preview is not None:
+                    source = preview
+                elif project.hands_over_originals(settled=settled):
+                    source = original
+                else:
+                    source = preview or original
+            elif project.hands_over_originals(settled=settled):
                 source = original
             elif preview is not None:
                 source = preview
-            else:
-                orig_blob = await self._media.get_object(original.content_hash)
-                fname_lower = (original.filename or "").lower()
-                is_video_asset = (
-                    (orig_blob is not None and (orig_blob.content_type or "").startswith("video/"))
-                    or fname_lower.endswith((".mp4", ".mov", ".webm", ".m4v", ".ogg"))
-                )
-                if is_video_asset:
-                    source = original
 
         if source is None:
             return NOTHING
 
-        blob = await self._media.get_object(source.content_hash)
+        blob = orig_blob if source is original else await self._media.get_object(source.content_hash)
         if blob is None:
             return NOTHING
 
@@ -220,5 +227,9 @@ class AssetLinker:
             # approved original is handed one too.
             url=url,
             is_original=source is original,
-            content_type=blob.content_type,
+            content_type=(
+                "video/mp4"
+                if is_video_asset and not (blob.content_type or "").startswith("video/")
+                else blob.content_type
+            ),
         )

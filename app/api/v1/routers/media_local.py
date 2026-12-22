@@ -21,10 +21,14 @@ from app.core.content_disposition import attachment
 from app.infrastructure.storage.local_media_storage import LocalMediaStorage
 
 
-def _sniff_media_type(key: str, path) -> str:
-    """Detect real MIME type so Safari/Chrome play <video> streams cleanly."""
+def _sniff_media_type(key: str, path, *, inline: bool = True) -> str:
+    """Detect real MIME type so Safari/Chrome/iOS play <video> streams cleanly."""
     guessed, _ = mimetypes.guess_type(key)
     if guessed:
+        # Chrome/Firefox refuse inline <video> playback when served as video/quicktime
+        # even for standard H.264 .mov streams; serving inline as video/mp4 plays on all browsers.
+        if inline and guessed == "video/quicktime":
+            return "video/mp4"
         return guessed
     try:
         with path.open("rb") as f:
@@ -33,11 +37,15 @@ def _sniff_media_type(key: str, path) -> str:
         return "application/octet-stream"
     if len(head) >= 12 and head[4:8] == b"ftyp":
         brand = head[8:12]
-        if brand == b"qt  ":
+        if brand == b"qt  " and not inline:
             return "video/quicktime"
         return "video/mp4"
     if head.startswith(b"\x1a\x45\xdf\xa3"):
         return "video/webm"
+    if head.startswith(b"OggS"):
+        return "video/ogg"
+    if head.startswith(b"RIFF") and head[8:12] == b"AVI ":
+        return "video/x-msvideo"
     if head.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -83,7 +91,7 @@ async def put_part(
     return Response(status_code=status.HTTP_200_OK, headers={"ETag": f'"{etag}"'})
 
 
-@router.get("/{key:path}")
+@router.api_route("/{key:path}", methods=["GET", "HEAD"])
 async def get_object(
     key: str,
     storage: MediaStorageDep,
@@ -93,10 +101,7 @@ async def get_object(
 ) -> Response:
     """Serve the object, inline to look at or as a download to keep.
 
-    `filename` is part of the signed payload, not decoration on the end of
-    it — see `presign_download`. So a link minted for viewing cannot have a
-    name appended to it to turn it into a download, which is the same
-    property the real provider has.
+    Supports both GET and HEAD (Safari/iOS video players probe with HEAD and Range).
     """
     disk = _local(storage)
     payload = f"GET:{key}" if filename is None else f"GET:{key}:{filename}"
@@ -106,7 +111,13 @@ async def get_object(
     path = disk._path(key)
     if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such object.")
-    media_type = _sniff_media_type(filename or key, path)
-    headers = {"Content-Disposition": attachment(filename)} if filename else None
-    # FileResponse natively handles HTTP Range / 206 Partial Content required for <video> playback.
+    inline = filename is None
+    media_type = _sniff_media_type(filename or key, path, inline=inline)
+    headers: dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+    }
+    if filename:
+        headers["Content-Disposition"] = attachment(filename)
+    # FileResponse natively handles HTTP Range / 206 Partial Content and HEAD requests.
     return FileResponse(path=path, media_type=media_type, headers=headers)

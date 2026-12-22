@@ -34,9 +34,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
 
-# curl is used by the compose healthcheck.
+# curl is used by the compose healthcheck; ffmpeg transcodes uploaded videos
+# (iPhone .mov HEVC, ProRes, non-faststart MP4) into browser-playable H.264 MP4 previews.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends curl ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root. Containers should never run the app as uid 0.

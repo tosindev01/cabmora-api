@@ -27,6 +27,7 @@ from app.domain.entities.user import User
 from app.domain.repositories.media_repository import MediaRepository
 from app.domain.repositories.project_repository import ProjectRepository
 from app.domain.services.media_storage import MediaStorage, UploadTicket
+from app.infrastructure.media.video_transcoder import infer_media_content_type
 
 #: Stills and moving pictures. Video was refused outright until now, on the
 #: reasoning that nothing could play it back — true of camera-native formats
@@ -96,6 +97,7 @@ class RequestUpload:
             raise PermissionDeniedError("You cannot upload to this project.")
 
         content_hash = content_hash.strip().lower()
+        content_type = infer_media_content_type(filename, content_type)
         if len(content_hash) != 64 or not set(content_hash) <= _HEX:
             # Checked because the hash becomes the object key. A malformed one
             # would be stored happily and never found again.
