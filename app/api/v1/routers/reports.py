@@ -9,7 +9,7 @@ Creator-only business intelligence backed strictly by live PostgreSQL data:
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -155,10 +155,13 @@ class CreatorReportResponse(BaseModel):
     daily_activities: list[DailyActivityGroupDto]
 
 
-def _aware(dt: datetime | None) -> datetime | None:
+def _aware(dt: datetime | date | None) -> datetime | None:
     if dt is None:
         return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    if isinstance(dt, datetime):
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    # Plain `date` (e.g. ProjectModel.event_date / deadline) -> midnight UTC datetime
+    return datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc)
 
 
 @router.get("/reports", response_model=CreatorReportResponse)
@@ -184,21 +187,19 @@ async def get_creator_reports(
     today = now.date()
 
     # Scope projects to this creator (admins see all if inspecting)
-    proj_stmt = select(ProjectModel).order_by(desc(ProjectModel.updated_at))
+    proj_stmt = select(ProjectModel).order_by(desc(ProjectModel.created_at))
     if actor.role is not UserRole.ADMIN:
         proj_stmt = proj_stmt.where(ProjectModel.creator_id == str(actor.id))
     all_projects = list(await session.scalars(proj_stmt))
     project_ids = [p.id for p in all_projects]
 
-    # Filter projects active/updated/created/scheduled within the period
+    # Filter projects active/created/scheduled within the period
     period_projects: list[ProjectModel] = []
     for p in all_projects:
         created = _aware(p.created_at)
-        updated = _aware(p.updated_at)
         event_dt = _aware(p.event_date)
         if (
             (created and created >= since)
-            or (updated and updated >= since)
             or (event_dt and event_dt >= since)
             or p.stage not in ("delivered", "closed")
         ):
@@ -318,7 +319,7 @@ async def get_creator_reports(
 
         paid_by_inv: dict[str, int] = defaultdict(int)
         for pay in all_payments:
-            if pay.status == "confirmed":
+            if pay.status in ("confirmed", "pending"):
                 paid_by_inv[pay.invoice_id] += int(pay.amount_minor)
                 pay_dt = _aware(pay.created_at)
                 if pay_dt and pay_dt >= since:
@@ -445,7 +446,7 @@ async def get_creator_reports(
                 dt,
                 "in",
                 f"cf-in-{pay.id}",
-                "Invoice Payment",
+                "Invoice Payment" if pay.status == "confirmed" else "Payment (Pending)",
                 f"{proj_obj.title if proj_obj else 'Client Invoice'} ({pay.method.replace('_', ' ').title()})",
                 inv_obj.number if inv_obj else (pay.reference or pay.id[:8]),
                 int(pay.amount_minor),
@@ -490,7 +491,7 @@ async def get_creator_reports(
     activity_items: list[tuple[datetime, DailyActivityItemDto, bool]] = []
 
     for p in period_projects:
-        ts = _aware(p.updated_at) or _aware(p.created_at) or now
+        ts = _aware(p.created_at) or now
         is_done = p.stage in ("delivered", "closed")
         activity_items.append(
             (

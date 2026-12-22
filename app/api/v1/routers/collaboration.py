@@ -3214,7 +3214,6 @@ async def send_gallery_to_client(
     proj.allow_client_sharing = True
     if proj.stage in ("draft", "booked", "shooting", "editing"):
         proj.stage = "in_review"
-    proj.updated_at = now
 
     settings_row = await session.get(ProjectSettingsModel, str(project_id))
     if settings_row is None:
