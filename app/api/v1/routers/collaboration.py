@@ -98,7 +98,9 @@ from app.api.schemas.collaboration import (
     CommunityFollowerDto,
     CommunityFollowersResponse,
     CommunityMediaUploadResponse,
+    CommunityPostArchiveRequest,
     CommunityPostDto,
+    CommunityPostUpdateRequest,
     CommunityShareCompletedJobRequest,
     CreatorBriefingResponse,
     CreatorReferralEntryDto,
@@ -1977,13 +1979,22 @@ async def _resolve_project_preview_urls(
 
 
 async def _load_community_feed(
-    session: AsyncSession, storage: MediaStorage | None = None
+    session: AsyncSession,
+    storage: MediaStorage | None = None,
+    viewer_id: str | None = None,
 ) -> CommunityFeedResponse:
     post_rows = list(
         await session.scalars(
             select(CommunityPostModel).order_by(CommunityPostModel.created_at.desc())
         )
     )
+    # Hide archived posts from other users; keep owner's own archived posts visible
+    # with `is_archived=True` so the creator can manage and unarchive them.
+    post_rows = [
+        p
+        for p in post_rows
+        if not p.is_archived or (viewer_id is not None and p.creator_id == viewer_id)
+    ]
     comment_rows = list(
         await session.scalars(
             select(CommunityCommentModel).order_by(CommunityCommentModel.created_at.asc())
@@ -2003,15 +2014,23 @@ async def _load_community_feed(
     )
     auto_follow_rows = list(await session.scalars(select(CommunityAutoFollowModel)))
 
-    # Refresh live user avatars AND active subscription plan badge for every creator on the feed.
+    # Refresh live user avatars AND active subscription plan badge for every creator & commenter.
     creator_ids = {p.creator_id for p in post_rows if p.creator_id}
+    comment_author_ids = {cm.author_id for cm in comment_rows if cm.author_id}
+    all_user_ids = creator_ids | comment_author_ids
     live_avatars: dict[str, str] = {}
     live_plans: dict[str, tuple[str, str]] = {}
     known_user_ids: set[str] = set()
-    if creator_ids:
-        user_rows = list(
-            await session.scalars(select(UserModel).where(UserModel.id.in_(creator_ids)))
-        )
+    user_id_by_name: dict[str, str] = {}
+    all_users_for_lookup = list(await session.scalars(select(UserModel)))
+    for u in all_users_for_lookup:
+        full_lower = f"{u.first_name} {u.last_name}".strip().lower()
+        if full_lower:
+            user_id_by_name[full_lower] = u.id
+        if u.email:
+            user_id_by_name[u.email.lower()] = u.id
+    if all_user_ids:
+        user_rows = [u for u in all_users_for_lookup if u.id in all_user_ids]
         for u in user_rows:
             known_user_ids.add(u.id)
             if u.avatar_key and storage is not None:
@@ -2027,12 +2046,19 @@ async def _load_community_feed(
 
     comments_by_post: dict[str, list[CommunityCommentDto]] = {}
     for cm in comment_rows:
+        resolved_author_id = cm.author_id or user_id_by_name.get((cm.author_name or "").strip().lower())
+        resolved_avatar = (
+            live_avatars.get(resolved_author_id, "")
+            if resolved_author_id and resolved_author_id in known_user_ids
+            else cm.author_avatar
+        )
         comments_by_post.setdefault(cm.post_id, []).append(
             CommunityCommentDto(
                 id=cm.id,
+                author_id=resolved_author_id,
                 author_name=cm.author_name,
                 author_role="client" if cm.author_role == "client" else "creator",
-                author_avatar=cm.author_avatar,
+                author_avatar=resolved_avatar,
                 text=cm.text,
                 created_at=_format_relative_time(cm.created_at, cm.created_at_label),
                 created_at_iso=_to_iso(cm.created_at),
@@ -2083,6 +2109,7 @@ async def _load_community_feed(
                 media_urls=media_urls,
                 likes_count=p.likes_count,
                 liked_by_me=p.liked_by_me,
+                is_archived=bool(p.is_archived),
                 comments=comments_by_post.get(p.id, []),
                 created_at=_format_relative_time(p.created_at, p.created_at_label),
                 created_at_iso=_to_iso(p.created_at),
@@ -2144,8 +2171,11 @@ async def _load_community_feed(
 async def get_community_feed(
     session: Annotated[AsyncSession, Depends(get_session)],
     storage: OptionalStorageDep = None,
+    caller: OptionalUserDep = None,
 ) -> CommunityFeedResponse:
-    return await _load_community_feed(session, storage)
+    return await _load_community_feed(
+        session, storage, viewer_id=str(caller.id) if caller is not None else None
+    )
 
 
 @router.get("/community/followers", response_model=CommunityFollowersResponse)
@@ -2207,6 +2237,8 @@ async def _load_community_creator_profile(
             .order_by(CommunityPostModel.created_at.desc())
         )
     )
+    if str(actor.id) != creator_id:
+        post_rows = [p for p in post_rows if not p.is_archived]
 
     if user_row is None and studio_row is None and not post_rows:
         raise HTTPException(
@@ -2224,11 +2256,21 @@ async def _load_community_creator_profile(
                 .order_by(CommunityCommentModel.created_at.asc())
             )
         )
+    all_users_for_lookup = list(await session.scalars(select(UserModel)))
+    user_id_by_name: dict[str, str] = {}
+    for u in all_users_for_lookup:
+        full_lower = f"{u.first_name} {u.last_name}".strip().lower()
+        if full_lower:
+            user_id_by_name[full_lower] = u.id
+        if u.email:
+            user_id_by_name[u.email.lower()] = u.id
     comments_by_post: dict[str, list[CommunityCommentDto]] = {}
     for cm in comment_rows:
+        resolved_author_id = cm.author_id or user_id_by_name.get((cm.author_name or "").strip().lower())
         comments_by_post.setdefault(cm.post_id, []).append(
             CommunityCommentDto(
                 id=cm.id,
+                author_id=resolved_author_id,
                 author_name=cm.author_name,
                 author_role="client" if cm.author_role == "client" else "creator",
                 author_avatar=cm.author_avatar,
@@ -2282,6 +2324,7 @@ async def _load_community_creator_profile(
                 media_urls=media_urls,
                 likes_count=p.likes_count,
                 liked_by_me=p.liked_by_me,
+                is_archived=bool(p.is_archived),
                 comments=comments_by_post.get(p.id, []),
                 created_at=_format_relative_time(p.created_at, p.created_at_label),
                 created_at_iso=_to_iso(p.created_at),
@@ -2677,7 +2720,75 @@ async def share_completed_job_to_community(
     )
     session.add(new_post)
     await session.commit()
-    return await _load_community_feed(session, storage)
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
+
+
+@router.patch("/community/posts/{post_id}", response_model=CommunityFeedResponse)
+async def update_community_post(
+    post_id: str,
+    body: CommunityPostUpdateRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
+) -> CommunityFeedResponse:
+    """Update/edit a community post (owner or admin only)."""
+    post = await session.get(CommunityPostModel, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    if actor.role is not UserRole.ADMIN and post.creator_id != str(actor.id):
+        raise HTTPException(status_code=403, detail="You can only edit your own posts.")
+    if body.caption is not None:
+        post.caption = body.caption.strip()
+    if body.project_title is not None:
+        post.project_title = body.project_title.strip()
+    if body.project_type is not None:
+        post.project_type = body.project_type.strip()
+    if body.location is not None:
+        post.location = body.location.strip()
+    if body.deliverables_summary is not None:
+        post.deliverables_summary = body.deliverables_summary.strip()
+    await session.commit()
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
+
+
+@router.post("/community/posts/{post_id}/archive", response_model=CommunityFeedResponse)
+async def archive_community_post(
+    post_id: str,
+    body: CommunityPostArchiveRequest,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
+) -> CommunityFeedResponse:
+    """Archive or unarchive a community post (owner or admin only)."""
+    post = await session.get(CommunityPostModel, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    if actor.role is not UserRole.ADMIN and post.creator_id != str(actor.id):
+        raise HTTPException(status_code=403, detail="You can only archive your own posts.")
+    post.is_archived = bool(body.archived)
+    await session.commit()
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
+
+
+@router.delete("/community/posts/{post_id}", response_model=CommunityFeedResponse)
+async def delete_community_post(
+    post_id: str,
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
+) -> CommunityFeedResponse:
+    """Permanently delete a community post and its comments (owner or admin only)."""
+    post = await session.get(CommunityPostModel, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    if actor.role is not UserRole.ADMIN and post.creator_id != str(actor.id):
+        raise HTTPException(status_code=403, detail="You can only delete your own posts.")
+    await session.execute(
+        delete(CommunityCommentModel).where(CommunityCommentModel.post_id == post_id)
+    )
+    await session.delete(post)
+    await session.commit()
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
 
 
 @router.post("/community/posts/{post_id}/like", response_model=CommunityFeedResponse)
@@ -2729,7 +2840,7 @@ async def toggle_like_community_post(
             post.liked_by_me = False
             post.likes_count = max(0, post.likes_count - 1)
         await session.commit()
-    return await _load_community_feed(session, storage)
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
 
 
 @router.post("/community/posts/{post_id}/comments", response_model=CommunityFeedResponse)
@@ -2747,6 +2858,7 @@ async def comment_on_community_post(
             CommunityCommentModel(
                 id=f"cm-{uuid4().hex[:10]}",
                 post_id=post_id,
+                author_id=str(actor.id),
                 author_name=actor.full_name or actor.email,
                 author_role=body.author_role,
                 author_avatar=avatar_url,
@@ -2756,7 +2868,7 @@ async def comment_on_community_post(
             )
         )
         await session.commit()
-    return await _load_community_feed(session, storage)
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
 
 
 @router.post("/community/collaborations", response_model=CommunityFeedResponse)

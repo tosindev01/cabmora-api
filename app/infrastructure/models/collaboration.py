@@ -182,6 +182,7 @@ class CommunityPostModel(Base):
     media_urls_json: Mapped[str] = mapped_column(Text, default="[]")
     likes_count: Mapped[int] = mapped_column(Integer, default=0)
     liked_by_me: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at_label: Mapped[str] = mapped_column(String(64), default="Just now")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -191,6 +192,7 @@ class CommunityCommentModel(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     post_id: Mapped[str] = mapped_column(String(64), index=True)
+    author_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     author_name: Mapped[str] = mapped_column(String(200))
     author_role: Mapped[str] = mapped_column(String(32), default="creator")
     author_avatar: Mapped[str] = mapped_column(String(500), default="")

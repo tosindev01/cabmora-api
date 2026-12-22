@@ -247,6 +247,7 @@ class ClientBriefingResponse(BaseModel):
 
 class CommunityCommentDto(BaseModel):
     id: str
+    author_id: str | None = None
     author_name: str
     author_role: Literal["creator", "client"]
     author_avatar: str
@@ -276,9 +277,22 @@ class CommunityPostDto(BaseModel):
     media_urls: list[str] = Field(default_factory=list)
     likes_count: int
     liked_by_me: bool
+    is_archived: bool = False
     comments: list[CommunityCommentDto] = Field(default_factory=list)
     created_at: str
     created_at_iso: str | None = None
+
+
+class CommunityPostUpdateRequest(BaseModel):
+    caption: str | None = Field(default=None, min_length=1, max_length=2000)
+    project_title: str | None = Field(default=None, min_length=1, max_length=240)
+    project_type: str | None = Field(default=None, max_length=80)
+    location: str | None = Field(default=None, max_length=200)
+    deliverables_summary: str | None = Field(default=None, max_length=300)
+
+
+class CommunityPostArchiveRequest(BaseModel):
+    archived: bool = True
 
 
 class CommunityMediaUploadResponse(BaseModel):
