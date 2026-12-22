@@ -13,15 +13,20 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CurrentActiveUserDep
+from app.api.deps import CurrentActiveUserDep, OptionalStorageDep
 from app.domain.entities.user import UserRole
 from app.infrastructure.database import get_session
+from app.infrastructure.documents.reportlab_report_renderer import (
+    render_creator_report_csv,
+    render_creator_report_pdf,
+)
 from app.infrastructure.models.collaboration import DirectMessageModel, ProjectTaskModel
+from app.infrastructure.models.creator_studio import CreatorStudioModel
 from app.infrastructure.models.enquiry import EnquiryModel
 from app.infrastructure.models.expense import CreatorExpenseModel
 from app.infrastructure.models.invoice import InvoiceLineItemModel, InvoiceModel, PaymentModel
@@ -678,6 +683,68 @@ async def get_creator_reports(
         completed_activities_count=sum(1 for _, _, d in activity_items if d),
         ongoing_activities_count=sum(1 for _, _, d in activity_items if not d),
         daily_activities=daily_groups,
+    )
+
+
+@router.get("/reports/pdf")
+async def download_creator_report_pdf(
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: OptionalStorageDep = None,
+    period: Literal["weekly", "monthly", "yearly"] = Query(default="monthly"),
+) -> Response:
+    """Download the full Creator Studio Report (Cash Flow, Invoices, Expenses, Projects) as a branded PDF."""
+    report = await get_creator_reports(actor=actor, session=session, period=period)
+    studio = await session.get(CreatorStudioModel, str(actor.id))
+    studio_name = (
+        (studio.studio_name if studio and studio.studio_name else None)
+        or actor.full_name
+        or "Cabmora Studio"
+    )
+    logo_bytes: bytes | None = None
+    if actor.avatar_key and storage is not None:
+        try:
+            logo_bytes = await storage.read(key=actor.avatar_key)
+        except Exception:
+            logo_bytes = None
+
+    pdf_bytes = render_creator_report_pdf(
+        report,
+        studio_name=studio_name,
+        creator_name=actor.full_name or actor.email,
+        creator_email=actor.email,
+        logo_bytes=logo_bytes,
+    )
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    filename = f"cabmora-studio-report-{period}-{stamp}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/reports/csv")
+async def download_creator_report_csv(
+    actor: CurrentActiveUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    period: Literal["weekly", "monthly", "yearly"] = Query(default="monthly"),
+) -> Response:
+    """Export the full Creator Studio Report (Summary, Cash Flow, Invoices, Expenses, Projects) as CSV."""
+    report = await get_creator_reports(actor=actor, session=session, period=period)
+    studio = await session.get(CreatorStudioModel, str(actor.id))
+    studio_name = (
+        (studio.studio_name if studio and studio.studio_name else None)
+        or actor.full_name
+        or "Cabmora Studio"
+    )
+    csv_bytes = render_creator_report_csv(report, studio_name=studio_name)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    filename = f"cabmora-studio-report-{period}-{stamp}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
