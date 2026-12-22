@@ -238,9 +238,9 @@ async def get_creator_reports(
     projects_due = [
         p
         for p in all_projects
-        if p.stage not in ("delivered", "closed")
+        if (p.stage or "") not in ("delivered", "closed")
         and (
-            (p.deadline is not None and p.deadline <= due_horizon)
+            (p.deadline is not None and (_aware(p.deadline) or now).date() <= due_horizon)
             or (p.event_date is not None and (_aware(p.event_date) or now).date() <= due_horizon)
         )
     ]
@@ -356,14 +356,15 @@ async def get_creator_reports(
                 if cust
                 else (proj_row.title if proj_row else "Studio Client")
             )
+            inv_number = inv.number or f"DRAFT-{inv.id[:8].upper()}"
             report_invoice_rows.append(
                 ReportInvoiceRowDto(
                     id=inv.id,
-                    number=inv.number,
+                    number=inv_number,
                     project_id=inv.project_id,
-                    project_title=proj_row.title if proj_row else "Studio Project",
+                    project_title=(proj_row.title if proj_row and proj_row.title else "Studio Project"),
                     client_name=client_name,
-                    status=inv.status,
+                    status=inv.status or "draft",
                     settlement=settlement,
                     total_minor=inv_total,
                     paid_minor=inv_paid,
@@ -446,15 +447,21 @@ async def get_creator_reports(
         dt = _aware(pay.created_at) or now
         inv_obj = invoices_by_id.get(pay.invoice_id)
         proj_obj = projects_by_id.get(inv_obj.project_id) if inv_obj else None
+        inv_ref = (
+            (inv_obj.number if inv_obj and inv_obj.number else None)
+            or pay.reference
+            or pay.id[:8]
+        )
+        method_label = (pay.method or "other").replace("_", " ").title()
         raw_cf.append(
             (
                 dt,
                 "in",
                 f"cf-in-{pay.id}",
                 "Invoice Payment" if pay.status == "confirmed" else "Payment (Pending)",
-                f"{proj_obj.title if proj_obj else 'Client Invoice'} ({pay.method.replace('_', ' ').title()})",
-                inv_obj.number if inv_obj else (pay.reference or pay.id[:8]),
-                int(pay.amount_minor),
+                f"{(proj_obj.title if proj_obj and proj_obj.title else 'Client Invoice')} ({method_label})",
+                inv_ref,
+                int(pay.amount_minor or 0),
             )
         )
     for exp in expense_rows:
@@ -465,10 +472,10 @@ async def get_creator_reports(
                 dt,
                 "out",
                 f"cf-out-{exp.id}",
-                exp.category,
-                exp.description,
-                proj_obj.title if proj_obj else "Studio Expense",
-                int(exp.amount_minor),
+                exp.category or "General",
+                exp.description or "Studio Expense",
+                (proj_obj.title if proj_obj and proj_obj.title else "Studio Expense"),
+                int(exp.amount_minor or 0),
             )
         )
 
@@ -497,7 +504,8 @@ async def get_creator_reports(
 
     for p in period_projects:
         ts = _aware(p.created_at) or now
-        is_done = p.stage in ("delivered", "closed")
+        stage_val = p.stage or "draft"
+        is_done = stage_val in ("delivered", "closed")
         activity_items.append(
             (
                 ts,
@@ -506,8 +514,8 @@ async def get_creator_reports(
                     date_label=ts.strftime("%a, %-d %b %Y"),
                     timestamp_iso=ts.isoformat(),
                     kind="project",
-                    title=p.title,
-                    detail=f"Project stage: {p.stage.replace('_', ' ').title()} ({STAGE_PROGRESS.get(p.stage, 25)}%)",
+                    title=p.title or "Studio Project",
+                    detail=f"Project stage: {stage_val.replace('_', ' ').title()} ({STAGE_PROGRESS.get(stage_val, 25)}%)",
                     status="completed" if is_done else "ongoing",
                 ),
                 is_done,
@@ -516,7 +524,8 @@ async def get_creator_reports(
 
     for enq in period_enquiries:
         ts = _aware(enq.created_at) or now
-        is_done = enq.status in ("booked", "converted", "closed")
+        enq_status = enq.status or "new"
+        is_done = enq_status in ("booked", "converted", "closed", "won")
         activity_items.append(
             (
                 ts,
@@ -525,8 +534,8 @@ async def get_creator_reports(
                     date_label=ts.strftime("%a, %-d %b %Y"),
                     timestamp_iso=ts.isoformat(),
                     kind="booking",
-                    title=f"Client Enquiry — {enq.first_name} {enq.last_name}".strip(),
-                    detail=f"{enq.event_type or 'Booking'} • Status: {enq.status.replace('_', ' ').title()}",
+                    title=f"Client Enquiry — {(enq.first_name or '')} {(enq.last_name or '')}".strip(),
+                    detail=f"{enq.event_type or 'Booking'} • Status: {enq_status.replace('_', ' ').title()}",
                     status="completed" if is_done else "ongoing",
                 ),
                 is_done,
@@ -543,12 +552,12 @@ async def get_creator_reports(
                     date_label=ts.strftime("%a, %-d %b %Y"),
                     timestamp_iso=ts.isoformat(),
                     kind="income",
-                    title="Client Payment Confirmed",
-                    detail=f"Method: {pay.method.replace('_', ' ').title()}",
-                    status="completed",
-                    amount_minor=int(pay.amount_minor),
+                    title="Client Payment Confirmed" if pay.status == "confirmed" else "Client Payment Recorded",
+                    detail=f"Method: {(pay.method or 'other').replace('_', ' ').title()}",
+                    status="completed" if pay.status == "confirmed" else "ongoing",
+                    amount_minor=int(pay.amount_minor or 0),
                 ),
-                True,
+                pay.status == "confirmed",
             )
         )
 
@@ -562,10 +571,10 @@ async def get_creator_reports(
                     date_label=ts.strftime("%a, %-d %b %Y"),
                     timestamp_iso=ts.isoformat(),
                     kind="expense",
-                    title=f"Expense ({exp.category})",
-                    detail=exp.description,
+                    title=f"Expense ({exp.category or 'General'})",
+                    detail=exp.description or "",
                     status="completed",
-                    amount_minor=-int(exp.amount_minor),
+                    amount_minor=-int(exp.amount_minor or 0),
                 ),
                 True,
             )
