@@ -13,7 +13,7 @@ from typing import Annotated
 from datetime import date
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,7 @@ from app.api.deps import (
     get_create_project,
     get_get_project,
     get_list_projects,
+    get_provision_account,
     get_rate_project,
     get_set_project_members,
     get_summarise_projects,
@@ -41,7 +42,7 @@ from app.api.deps import (
     UserRepoDep,
 )
 from app.domain.entities.user import UserRole
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr, Field
 from app.api.schemas.page import Page
 from app.api.schemas.project import (
     ProjectMembersRequest,
@@ -55,6 +56,7 @@ from app.api.schemas.project import (
     ProjectSummaryResponse,
     ProjectUpdateRequest,
 )
+from app.application.use_cases.invites.provision_account import ProvisionAccount
 from app.application.use_cases.projects.change_project_stage import ChangeProjectStage
 from app.application.use_cases.projects.create_project import CreateProject
 from app.application.use_cases.projects.approve_project import ApproveProject
@@ -79,6 +81,21 @@ class CustomerOptionResponse(BaseModel):
     id: UUID
     full_name: str
     email: str
+
+
+class CreatorCustomerCreateRequest(BaseModel):
+    first_name: str = Field(min_length=1, max_length=100)
+    last_name: str = Field(min_length=1, max_length=100)
+    email: EmailStr
+    phone: str | None = Field(default=None, max_length=50)
+
+
+class CreatorCustomerCreateResponse(BaseModel):
+    id: UUID
+    full_name: str
+    email: str
+    invite_url: str | None = None
+    already_existed: bool = False
 
 
 #: Fields the entity does not carry — computed or looked up at response time.
@@ -410,9 +427,11 @@ async def approve_project(
 async def creator_list_customers(
     actor: CurrentStaffDep,
     session: Annotated[AsyncSession, Depends(get_session)],
+    q: str | None = Query(default=None, max_length=255),
     users: UserRepoDep = None,  # type: ignore[assignment]
 ) -> list[CustomerOptionResponse]:
-    """Registered customer accounts this creator has worked with (never another creator's clients)."""
+    """Registered customer accounts this creator has worked with, plus exact-email lookup."""
+    query_clean = (q or "").strip().lower()
     if actor.role is UserRole.CREATOR:
         uid = str(actor.id)
         member_project_ids = list(
@@ -438,20 +457,91 @@ async def creator_list_customers(
             )
         )
         allowed_ids = {UUID(cid) for cid in (proj_customer_ids | enq_customer_ids) if cid}
-        if not allowed_ids:
-            return []
-        matched = await users.get_many(allowed_ids)
-        return [
-            CustomerOptionResponse(id=u.id, full_name=u.full_name, email=u.email)
-            for u in matched.values()
-            if u.role is UserRole.CUSTOMER
-        ]
+        matched_users: dict[UUID, User] = (
+            await users.get_many(allowed_ids) if allowed_ids else {}
+        )
+        results: list[CustomerOptionResponse] = []
+        seen: set[UUID] = set()
+        for u in matched_users.values():
+            if u.role is not UserRole.CUSTOMER:
+                continue
+            if query_clean and (
+                query_clean not in u.full_name.lower()
+                and query_clean not in u.email.lower()
+            ):
+                continue
+            seen.add(u.id)
+            results.append(CustomerOptionResponse(id=u.id, full_name=u.full_name, email=u.email))
 
-    customers = await users.list_all(limit=100, offset=0, role=UserRole.CUSTOMER)
+        # Allow exact-email lookup so a creator can attach a client who already registered
+        # on Cabmora without exposing any other creator's client directory.
+        if query_clean and "@" in query_clean:
+            exact = await users.get_by_email(query_clean)
+            if exact is not None and exact.role is UserRole.CUSTOMER and exact.id not in seen:
+                results.insert(
+                    0,
+                    CustomerOptionResponse(
+                        id=exact.id, full_name=exact.full_name, email=exact.email
+                    ),
+                )
+        return results
+
+    customers = await users.list_all(
+        limit=100, offset=0, role=UserRole.CUSTOMER, search=query_clean or None
+    )
     return [
         CustomerOptionResponse(id=u.id, full_name=u.full_name, email=u.email)
         for u in customers
     ]
+
+
+@creator_router.post(
+    "/customers",
+    response_model=CreatorCustomerCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def creator_create_customer(
+    body: CreatorCustomerCreateRequest,
+    actor: CurrentStaffDep,
+    provision: Annotated[ProvisionAccount, Depends(get_provision_account)],
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> CreatorCustomerCreateResponse:
+    """Create and invite a client account directly from a creator's New Project modal.
+
+    If a customer account already exists for that email, returns it cleanly so the
+    creator can link them to the new project immediately without a duplicate-email error.
+    """
+    clean_email = str(body.email).strip().lower()
+    existing = await users.get_by_email(clean_email)
+    if existing is not None:
+        if existing.role is not UserRole.CUSTOMER:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="That email belongs to a creator or staff account, not a client account.",
+            )
+        return CreatorCustomerCreateResponse(
+            id=existing.id,
+            full_name=existing.full_name,
+            email=existing.email,
+            invite_url=None,
+            already_existed=True,
+        )
+
+    provisioned = await provision.execute(
+        email=clean_email,
+        first_name=body.first_name.strip(),
+        last_name=body.last_name.strip(),
+        role=UserRole.CUSTOMER,
+        phone=(body.phone or "").strip() or None,
+        reply_to=actor.email,
+    )
+    return CreatorCustomerCreateResponse(
+        id=provisioned.user.id,
+        full_name=provisioned.user.full_name,
+        email=provisioned.user.email,
+        invite_url=provisioned.invite_url,
+        already_existed=False,
+    )
 
 
 @creator_router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
