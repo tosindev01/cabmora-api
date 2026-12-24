@@ -86,7 +86,7 @@ async def report_issue(
         base_url = settings.public_base_url.rstrip("/")
         portal_path = "/client/issues" if actor.role is UserRole.CUSTOMER else "/issues"
         sender = get_email_sender()
-        # 1. Confirm receipt with reference number to the user
+        # Confirm receipt with reference number directly to the user's personal email
         await sender.send_issue_notification(
             to=actor.email,
             recipient_first_name=actor.first_name or "there",
@@ -99,28 +99,6 @@ async def report_issue(
             is_status_update=False,
             detail=resp.detail,
         )
-        # 2. Alert Cabmora support inbox
-        support_to = (settings.support_email or "").strip()
-        if support_to and support_to.lower() != actor.email.lower():
-            admin_url = (
-                f"{settings.admin_base_url.rstrip('/')}/admin/issues"
-                if settings.admin_base_url
-                else f"{base_url}/admin/issues"
-            )
-            await sender.send_issue_notification(
-                to=support_to,
-                recipient_first_name="Cabmora Support",
-                reference_number=resp.reference_number,
-                category=resp.category,
-                summary=resp.summary,
-                status_label=_status_label(resp.status),
-                portal_url=admin_url,
-                is_admin_alert=True,
-                is_status_update=False,
-                reporter_name=actor.full_name or actor.email,
-                reporter_email=actor.email,
-                detail=resp.detail,
-            )
     except Exception:
         pass
     return resp

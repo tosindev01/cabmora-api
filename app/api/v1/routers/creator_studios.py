@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, status
 from app.api.deps import (
     CurrentActiveUserDep,
     OptionalStorageDep,
+    get_email_sender,
     get_get_my_creator_studio,
     get_get_public_creator_studio,
     get_list_creator_bookings,
@@ -13,6 +14,9 @@ from app.api.deps import (
     get_update_creator_booking_status,
     get_update_my_creator_studio,
 )
+from app.core.config import get_settings
+from app.infrastructure.models.creator_studio import CreatorStudioModel
+from app.infrastructure.models.user import UserModel
 from app.application.services.entitlements import require_feature
 from app.infrastructure.database import get_session
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -201,6 +205,7 @@ async def submit_booking(
     slug: str,
     body: CreatorBookingCreateRequest,
     use_case: Annotated[SubmitCreatorBooking, Depends(get_submit_creator_booking)],
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CreatorBookingResponse:
     booking = await use_case.execute(
         slug,
@@ -215,6 +220,49 @@ async def submit_booking(
         budget_range=body.budget_range,
         project_brief=body.project_brief,
     )
+    # Notify the creator's personal/studio email directly (never Cabmora's central email)
+    # and acknowledge the client with Reply-To pointing straight to the creator.
+    try:
+        creator_user = await session.get(UserModel, str(booking.creator_id))
+        studio_row = await session.get(CreatorStudioModel, str(booking.creator_id))
+        creator_email = (
+            (studio_row.primary_email if studio_row and studio_row.primary_email else "")
+            or (creator_user.email if creator_user else "")
+        ).strip()
+        base_url = get_settings().public_base_url.rstrip("/")
+        sender = get_email_sender()
+        if creator_email:
+            brief_parts = [
+                part
+                for part in (
+                    f"Service: {booking.service_title}" if booking.service_title else "",
+                    f"Preferred date: {booking.preferred_date}" if booking.preferred_date else "",
+                    f"Location: {booking.location}" if booking.location else "",
+                    f"Budget: {booking.budget_range}" if booking.budget_range else "",
+                    booking.project_brief,
+                )
+                if part
+            ]
+            await sender.send_enquiry_received(
+                to=creator_email,
+                name=booking.client_name,
+                email=booking.client_email,
+                phone=booking.client_phone or None,
+                event_type=booking.event_type or booking.service_title or "Booking Request",
+                event_date=None,
+                message="\n".join(brief_parts) or "New studio booking request.",
+                enquiry_id=booking.id,
+                reply_to=booking.client_email,
+                link_url=f"{base_url}/bookings",
+            )
+            await sender.send_enquiry_acknowledgement(
+                to=booking.client_email,
+                name=booking.client_name,
+                event_type=booking.event_type or booking.service_title or "Booking Request",
+                reply_to=creator_email,
+            )
+    except Exception:
+        pass
     return _to_booking_response(booking)
 
 

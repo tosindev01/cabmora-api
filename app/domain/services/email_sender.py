@@ -13,7 +13,9 @@ class EmailSender(ABC):
     """
 
     @abstractmethod
-    async def send_invite(self, *, to: str, first_name: str, invite_url: str) -> None:
+    async def send_invite(
+        self, *, to: str, first_name: str, invite_url: str, reply_to: str | None = None
+    ) -> None:
         """Ask someone to set a password on an account created for them."""
 
     @abstractmethod
@@ -49,6 +51,7 @@ class EmailSender(ABC):
         gallery_url: str,
         note: str | None = None,
         hands_over_originals: bool = False,
+        reply_to: str | None = None,
     ) -> None:
         """Tell a client their photographs are waiting.
 
@@ -76,6 +79,7 @@ class EmailSender(ABC):
         body: str,
         url: str,
         about_a_photograph: bool = False,
+        reply_to: str | None = None,
     ) -> None:
         """Tell one side that the other has written something.
 
@@ -98,6 +102,7 @@ class EmailSender(ABC):
         project_title: str,
         request: str,
         gallery_url: str,
+        reply_to: str | None = None,
     ) -> None:
         """Tell a client the change they asked for has been made."""
 
@@ -114,6 +119,7 @@ class EmailSender(ABC):
         invoice_url: str,
         document: tuple[str, bytes, str] | None = None,
         bank: object | None = None,
+        reply_to: str | None = None,
     ) -> None:
         """Tell a client an invoice is ready, for how much, and by when.
 
@@ -141,6 +147,8 @@ class EmailSender(ABC):
         event_date: datetime | None,
         message: str,
         enquiry_id: UUID,
+        reply_to: str | None = None,
+        link_url: str | None = None,
     ) -> None:
         """Tell whoever watches the pipeline that a lead has arrived.
 
@@ -151,7 +159,7 @@ class EmailSender(ABC):
 
     @abstractmethod
     async def send_enquiry_acknowledgement(
-        self, *, to: str, name: str, event_type: str
+        self, *, to: str, name: str, event_type: str, reply_to: str | None = None
     ) -> None:
         """Tell the sender we have it, and what happens next.
 
@@ -168,6 +176,7 @@ class EmailSender(ABC):
         starts_at: datetime,
         duration_minutes: int,
         meeting_url: str | None,
+        reply_to: str | None = None,
     ) -> None:
         """Confirm a call the moment it is put in the diary.
 
@@ -186,6 +195,7 @@ class EmailSender(ABC):
         starts_at: datetime,
         duration_minutes: int,
         meeting_url: str | None,
+        reply_to: str | None = None,
     ) -> None:
         """Remind one party that a call is about to start.
 
@@ -219,6 +229,7 @@ class EmailSender(ABC):
         budget_or_split: str,
         message: str,
         community_url: str,
+        reply_to: str | None = None,
     ) -> None:
         """Notify a creator when another user sends a Community collaboration proposal."""
 
@@ -232,6 +243,7 @@ class EmailSender(ABC):
         proposed_role: str,
         status: str,
         community_url: str,
+        reply_to: str | None = None,
     ) -> None:
         """Notify the requester when a Community collaboration proposal is accepted or declined."""
 

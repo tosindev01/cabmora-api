@@ -94,6 +94,7 @@ class ConvertEnquiry:
                 # somebody you can actually ring.
                 phone=enquiry.phone,
                 whatsapp=enquiry.whatsapp,
+                reply_to=actor.email,
             )
             customer, invite_url = provisioned.user, provisioned.invite_url
         elif existing.role is UserRole.CUSTOMER:

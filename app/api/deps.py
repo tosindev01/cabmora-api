@@ -694,10 +694,19 @@ def get_list_open_slots(enquiries: EnquiryRepoDep) -> ListOpenSlots:
 
 
 def get_submit_enquiry(
-    enquiries: EnquiryRepoDep, email: EmailSenderDep, notifier: NotifierDep
+    enquiries: EnquiryRepoDep,
+    email: EmailSenderDep,
+    notifier: NotifierDep,
+    users: UserRepoDep,
 ) -> SubmitEnquiry:
+    settings = get_settings()
     return SubmitEnquiry(
-        enquiries, email, notifier, get_settings().enquiry_notification_email
+        enquiries,
+        email,
+        notifier,
+        settings.enquiry_notification_email,
+        users=users,
+        public_base_url=settings.public_base_url,
     )
 
 

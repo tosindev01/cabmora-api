@@ -74,11 +74,13 @@ class ResendEmailSender(EmailSender):
         category: str,
         recovery: str,
         attachment: tuple[str, bytes, str] | None = None,
+        reply_to: str | None = None,
     ) -> None:
+        effective_reply_to = (reply_to or "").strip() or self._support_email
         payload: dict = {
             "from": self._from_header,
             "to": [to],
-            "reply_to": self._support_email,
+            "reply_to": effective_reply_to,
             "subject": message.subject,
             "html": message.html,
             "text": message.text,
@@ -125,7 +127,10 @@ class ResendEmailSender(EmailSender):
         event_date: datetime | None,
         message: str,
         enquiry_id: UUID,
+        reply_to: str | None = None,
+        link_url: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or email or self._support_email
         message_body = render_enquiry_received(
             name=name,
             email=email,
@@ -134,29 +139,36 @@ class ResendEmailSender(EmailSender):
             event_date=event_date,
             message=message,
             admin_url=(
-                f"{self._admin_base_url.rstrip('/')}/admin/enquiries/{enquiry_id}"
-                if self._admin_base_url
-                else None
+                link_url
+                if link_url is not None
+                else (
+                    f"{self._admin_base_url.rstrip('/')}/admin/enquiries/{enquiry_id}"
+                    if self._admin_base_url
+                    else None
+                )
             ),
-            support_email=self._support_email,
+            support_email=contact,
         )
         await self._deliver(
             to=to,
             message=message_body,
             category="enquiry_received",
             recovery=f"Enquiry {enquiry_id} is in the console regardless.",
+            reply_to=contact,
         )
 
     async def send_enquiry_acknowledgement(
-        self, *, to: str, name: str, event_type: str
+        self, *, to: str, name: str, event_type: str, reply_to: str | None = None
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_enquiry_acknowledgement(
-                name=name, event_type=event_type, support_email=self._support_email
+                name=name, event_type=event_type, support_email=contact
             ),
             category="enquiry_ack",
             recovery="",
+            reply_to=contact,
         )
 
     async def send_consultation_reminder(
@@ -168,16 +180,20 @@ class ResendEmailSender(EmailSender):
         starts_at: datetime,
         duration_minutes: int,
         meeting_url: str | None,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         message = render_consultation_reminder(
             first_name=recipient_first_name,
             with_name=with_name,
             starts_at=starts_at,
             duration_minutes=duration_minutes,
             meeting_url=meeting_url,
-            support_email=self._support_email,
+            support_email=contact,
         )
-        await self._deliver(to=to, message=message, category="reminder", recovery="")
+        await self._deliver(
+            to=to, message=message, category="reminder", recovery="", reply_to=contact
+        )
 
     async def send_consultation_booked(
         self,
@@ -187,19 +203,22 @@ class ResendEmailSender(EmailSender):
         starts_at: datetime,
         duration_minutes: int,
         meeting_url: str | None,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         message = render_consultation_booked(
             name=name,
             starts_at=starts_at,
             duration_minutes=duration_minutes,
             meeting_url=meeting_url,
-            support_email=self._support_email,
+            support_email=contact,
         )
         await self._deliver(
             to=to,
             message=message,
             category="consultation_booked",
             recovery="The consultation is booked regardless — confirm by hand.",
+            reply_to=contact,
         )
 
     async def send_password_reset(self, *, to: str, first_name: str, reset_url: str) -> None:
@@ -268,7 +287,9 @@ class ResendEmailSender(EmailSender):
         gallery_url: str,
         note: str | None = None,
         hands_over_originals: bool = False,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_gallery_ready(
@@ -278,10 +299,11 @@ class ResendEmailSender(EmailSender):
                 gallery_url=gallery_url,
                 note=note,
                 hands_over_originals=hands_over_originals,
-                support_email=self._support_email,
+                support_email=contact,
             ),
             category="gallery_ready",
             recovery=f"Gallery link: {gallery_url}",
+            reply_to=contact,
         )
 
     async def send_project_message(
@@ -294,7 +316,9 @@ class ResendEmailSender(EmailSender):
         body: str,
         url: str,
         about_a_photograph: bool = False,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_project_message(
@@ -304,10 +328,11 @@ class ResendEmailSender(EmailSender):
                 body=body,
                 url=url,
                 about_a_photograph=about_a_photograph,
-                support_email=self._support_email,
+                support_email=contact,
             ),
             category="project_message",
             recovery=f"Message link: {url}",
+            reply_to=contact,
         )
 
     async def send_amendment_resolved(
@@ -318,7 +343,9 @@ class ResendEmailSender(EmailSender):
         project_title: str,
         request: str,
         gallery_url: str,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_amendment_resolved(
@@ -326,10 +353,11 @@ class ResendEmailSender(EmailSender):
                 project_title=project_title,
                 request=request,
                 gallery_url=gallery_url,
-                support_email=self._support_email,
+                support_email=contact,
             ),
             category="amendment_resolved",
             recovery=f"Gallery link: {gallery_url}",
+            reply_to=contact,
         )
 
     async def send_invoice_issued(
@@ -344,7 +372,9 @@ class ResendEmailSender(EmailSender):
         invoice_url: str,
         document: tuple[str, bytes, str] | None = None,
         bank=None,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_invoice_issued(
@@ -355,24 +385,29 @@ class ResendEmailSender(EmailSender):
                 due_at=due_at,
                 invoice_url=invoice_url,
                 bank=bank,
-                support_email=self._support_email,
+                support_email=contact,
             ),
             category="invoice_issued",
             recovery=f"Invoice {number} was not delivered to {to}.",
             attachment=document,
+            reply_to=contact,
         )
 
-    async def send_invite(self, *, to: str, first_name: str, invite_url: str) -> None:
+    async def send_invite(
+        self, *, to: str, first_name: str, invite_url: str, reply_to: str | None = None
+    ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         message = render_invite(
             first_name=first_name,
             invite_url=invite_url,
-            support_email=self._support_email,
+            support_email=contact,
         )
         await self._deliver(
             to=to,
             message=message,
             category="invite",
             recovery=f"Invite link (send manually if needed): {invite_url}",
+            reply_to=contact,
         )
 
     async def send_welcome_email(
@@ -412,7 +447,9 @@ class ResendEmailSender(EmailSender):
         budget_or_split: str,
         message: str,
         community_url: str,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_collaboration_request(
@@ -425,10 +462,11 @@ class ResendEmailSender(EmailSender):
                 budget_or_split=budget_or_split,
                 message=message,
                 community_url=community_url,
-                support_email=self._support_email,
+                support_email=contact,
             ),
             category="collaboration_request",
             recovery=f"Community link: {community_url}",
+            reply_to=contact,
         )
 
     async def send_collaboration_response(
@@ -441,7 +479,9 @@ class ResendEmailSender(EmailSender):
         proposed_role: str,
         status: str,
         community_url: str,
+        reply_to: str | None = None,
     ) -> None:
+        contact = (reply_to or "").strip() or self._support_email
         await self._deliver(
             to=to,
             message=render_collaboration_response(
@@ -451,10 +491,11 @@ class ResendEmailSender(EmailSender):
                 proposed_role=proposed_role,
                 status=status,
                 community_url=community_url,
-                support_email=self._support_email,
+                support_email=contact,
             ),
             category="collaboration_response",
             recovery=f"Community link: {community_url}",
+            reply_to=contact,
         )
 
     async def send_issue_notification(

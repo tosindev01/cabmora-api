@@ -94,6 +94,11 @@ class ResolveComment:
             project_title=project.title,
             request=comment.body,
         )
+        creator = (
+            await self._users.get_by_id(project.creator_id)
+            if project.creator_id is not None
+            else None
+        )
         try:
             await self._email.send_amendment_resolved(
                 to=author.email,
@@ -101,6 +106,7 @@ class ResolveComment:
                 project_title=project.title,
                 request=comment.body,
                 gallery_url=f"{self._base_url}/client/projects/{project.id}",
+                reply_to=creator.email if creator is not None else None,
             )
         except Exception:  # noqa: BLE001
             # The request is genuinely resolved. Failing to say so must not

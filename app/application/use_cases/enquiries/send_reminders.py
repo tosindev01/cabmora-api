@@ -2,6 +2,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from app.domain.entities.user import UserRole
 from app.domain.repositories.enquiry_repository import EnquiryRepository
 from app.domain.repositories.user_repository import UserRepository
 from app.domain.services.email_sender import EmailSender
@@ -63,33 +64,39 @@ class SendConsultationReminders:
                 skipped += 1
                 continue
 
-            # The client, by the name and address they gave us.
-            # The stored first name, not the first word of a full name: "Mary Jane
-            # Smith" is not called Mary.
+            # Resolve the creator / owner first so client emails carry the creator's own name & Reply-To.
+            staff_id = enquiry.assigned_to or consultation.created_by
+            staff = await self._users.get_by_id(staff_id) if staff_id is not None else None
+
+            # For creator leads, name the creator directly; for in-house admin calls, name Cabmora.
+            client_with_name = (
+                staff.full_name
+                if staff is not None and staff.role is UserRole.CREATOR and staff.full_name
+                else "Cabmora"
+            )
             client_first = enquiry.first_name.strip() or "there"
             await self._email.send_consultation_reminder(
                 to=enquiry.email,
                 recipient_first_name=client_first,
-                with_name="Cabmora",
+                with_name=client_with_name,
                 starts_at=consultation.starts_at,
                 duration_minutes=consultation.duration_minutes,
                 meeting_url=consultation.meeting_url,
+                reply_to=staff.email if staff is not None else None,
             )
 
             # Whoever owns the lead. `assigned_to` first — the person who booked
             # it may have been covering for someone.
-            staff_id = enquiry.assigned_to or consultation.created_by
-            if staff_id is not None:
-                staff = await self._users.get_by_id(staff_id)
-                if staff is not None:
-                    await self._email.send_consultation_reminder(
-                        to=staff.email,
-                        recipient_first_name=staff.first_name,
-                        with_name=enquiry.full_name,
-                        starts_at=consultation.starts_at,
-                        duration_minutes=consultation.duration_minutes,
-                        meeting_url=consultation.meeting_url,
-                    )
+            if staff is not None:
+                await self._email.send_consultation_reminder(
+                    to=staff.email,
+                    recipient_first_name=staff.first_name,
+                    with_name=enquiry.full_name,
+                    starts_at=consultation.starts_at,
+                    duration_minutes=consultation.duration_minutes,
+                    meeting_url=consultation.meeting_url,
+                    reply_to=enquiry.email,
+                )
 
             await self._enquiries.mark_reminder_sent(consultation.id, moment)
             reminded += 1

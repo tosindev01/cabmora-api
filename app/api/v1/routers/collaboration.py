@@ -1790,7 +1790,7 @@ async def send_direct_message(
                 # Never block or fail the customer's sent message if AI reply fails
                 await session.rollback()
 
-    # Notify the other party by email via the active EmailSender (Mailtrap)
+    # Notify the other party directly (creator personal email <-> client personal email)
     try:
         base_url = get_settings().public_base_url.rstrip("/")
         if sender_role == "customer":
@@ -1805,6 +1805,7 @@ async def send_direct_message(
                         body=msg.body,
                         url=f"{base_url}/messages?project={project_id}",
                         about_a_photograph=False,
+                        reply_to=customer_email or actor.email,
                     )
         else:
             if customer_email:
@@ -1816,6 +1817,7 @@ async def send_direct_message(
                     body=msg.body,
                     url=f"{base_url}/client/messages",
                     about_a_photograph=False,
+                    reply_to=actor.email,
                 )
     except Exception:
         pass
@@ -3109,6 +3111,7 @@ async def request_community_collaboration(
                 budget_or_split=body.budget_or_split,
                 message=body.message,
                 community_url=f"{base_url}/community",
+                reply_to=actor.email,
             )
     except Exception:
         pass
@@ -3157,6 +3160,7 @@ async def respond_community_collaboration(
                     proposed_role=col.proposed_role,
                     status=col.status,
                     community_url=f"{base_url}{comm_path}",
+                    reply_to=actor.email,
                 )
         except Exception:
             pass
@@ -3231,6 +3235,7 @@ async def add_creator_team_member(
             to=row.email,
             first_name=fn or "Team Member",
             invite_url=invite_url,
+            reply_to=actor.email,
         )
     except Exception:
         pass
@@ -3640,6 +3645,7 @@ async def send_gallery_to_client(
                 gallery_url=share_url,
                 note=body.message.strip() or None,
                 hands_over_originals=(proj.watermark_policy == "never"),
+                reply_to=actor.email,
             )
         except Exception:
             pass

@@ -44,9 +44,19 @@ class RecordingSender(EmailSender):
     async def send_consultation_booked(self, **kwargs) -> None: ...
 
     async def send_consultation_reminder(
-        self, *, to, recipient_first_name, with_name, starts_at, duration_minutes, meeting_url
+        self,
+        *,
+        to,
+        recipient_first_name,
+        with_name,
+        starts_at,
+        duration_minutes,
+        meeting_url,
+        reply_to=None,
     ) -> None:
-        self.sent.append({"to": to, "with": with_name, "name": recipient_first_name})
+        self.sent.append(
+            {"to": to, "with": with_name, "name": recipient_first_name, "reply_to": reply_to}
+        )
 
 
 class ExplodingSender(RecordingSender):

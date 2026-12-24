@@ -19,7 +19,9 @@ class LoggingEmailSender(EmailSender):
     be relied on in production before Mailtrap is wired.
     """
 
-    async def send_invite(self, *, to: str, first_name: str, invite_url: str) -> None:
+    async def send_invite(
+        self, *, to: str, first_name: str, invite_url: str, reply_to: str | None = None
+    ) -> None:
         logger.info(
             "[email:invite] to=%s name=%s url=%s (not delivered — logging sender)",
             to,
@@ -71,6 +73,7 @@ class LoggingEmailSender(EmailSender):
         gallery_url,
         note=None,
         hands_over_originals=False,
+        reply_to=None,
     ) -> None:
         logger.info(
             "[email:gallery_ready] to=%s project=%s photos=%s url=%s note=%s "
@@ -80,7 +83,7 @@ class LoggingEmailSender(EmailSender):
 
     async def send_project_message(
         self, *, to, recipient_first_name, from_name, project_title, body, url,
-        about_a_photograph=False,
+        about_a_photograph=False, reply_to=None,
     ) -> None:
         logger.info(
             "[email:project_message] to=%s from=%s project=%s "
@@ -89,7 +92,7 @@ class LoggingEmailSender(EmailSender):
         )
 
     async def send_amendment_resolved(
-        self, *, to, first_name, project_title, request, gallery_url
+        self, *, to, first_name, project_title, request, gallery_url, reply_to=None
     ) -> None:
         logger.info(
             "[email:amendment_resolved] to=%s project=%s request=%.60r "
@@ -99,7 +102,7 @@ class LoggingEmailSender(EmailSender):
 
     async def send_invoice_issued(
         self, *, to, first_name, project_title, number, amount, due_at,
-        invoice_url, document=None, bank=None) -> None:
+        invoice_url, document=None, bank=None, reply_to=None) -> None:
         logger.info(
             "[email:invoice_issued] to=%s invoice=%s amount=%s due=%s pdf=%s "
             "(not delivered — logging sender)",
@@ -116,6 +119,7 @@ class LoggingEmailSender(EmailSender):
         starts_at: datetime,
         duration_minutes: int,
         meeting_url: str | None,
+        reply_to: str | None = None,
     ) -> None:
         logger.info(
             "[email:reminder] to=%s with=%s at=%s (%s min) url=%s "
@@ -138,6 +142,8 @@ class LoggingEmailSender(EmailSender):
         event_date: datetime | None,
         message: str,
         enquiry_id: UUID,
+        reply_to: str | None = None,
+        link_url: str | None = None,
     ) -> None:
         logger.info(
             "[email:enquiry-received] to=%s from=%s <%s> type=%s id=%s "
@@ -146,7 +152,7 @@ class LoggingEmailSender(EmailSender):
         )
 
     async def send_enquiry_acknowledgement(
-        self, *, to: str, name: str, event_type: str
+        self, *, to: str, name: str, event_type: str, reply_to: str | None = None
     ) -> None:
         logger.info(
             "[email:enquiry-ack] to=%s name=%s type=%s (not delivered — logging sender)",
@@ -161,6 +167,7 @@ class LoggingEmailSender(EmailSender):
         starts_at: datetime,
         duration_minutes: int,
         meeting_url: str | None,
+        reply_to: str | None = None,
     ) -> None:
         logger.info(
             "[email:consultation-booked] to=%s at=%s (%s min) url=%s "
@@ -197,6 +204,7 @@ class LoggingEmailSender(EmailSender):
         budget_or_split: str,
         message: str,
         community_url: str,
+        reply_to: str | None = None,
     ) -> None:
         logger.info(
             "[email:collab-request] to=%s from=%s project=%s role=%s "
@@ -214,6 +222,7 @@ class LoggingEmailSender(EmailSender):
         proposed_role: str,
         status: str,
         community_url: str,
+        reply_to: str | None = None,
     ) -> None:
         logger.info(
             "[email:collab-response] to=%s creator=%s project=%s status=%s "

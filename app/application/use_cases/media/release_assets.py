@@ -194,6 +194,11 @@ class ReleaseAssets:
             project_title=project.title,
             photo_count=count,
         )
+        creator = (
+            await self._users.get_by_id(project.creator_id)
+            if project.creator_id is not None
+            else None
+        )
         try:
             await self._email.send_gallery_ready(
                 to=customer.email,
@@ -203,6 +208,7 @@ class ReleaseAssets:
                 gallery_url=f"{self._base_url}/client/projects/{project.id}",
                 note=note,
                 hands_over_originals=await self._settled(project),
+                reply_to=creator.email if creator is not None else None,
             )
         except Exception:  # noqa: BLE001
             logger.exception(

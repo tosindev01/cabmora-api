@@ -118,7 +118,7 @@ class ConfirmConsultation:
             )
         )
 
-        await self._tell_the_client(enquiry, saved)
+        await self._tell_the_client(enquiry, saved, actor)
         return saved
 
     async def _schedule_or_fall_back(
@@ -204,7 +204,9 @@ class ConfirmConsultation:
                 "That overlaps a call already in the diary. Pick another time."
             )
 
-    async def _tell_the_client(self, enquiry: Enquiry, consultation: Consultation) -> None:
+    async def _tell_the_client(
+        self, enquiry: Enquiry, consultation: Consultation, actor: User | None = None
+    ) -> None:
         """Last, and never fatal — the call is confirmed either way.
 
         Raising here would report a failure for work that is done and invite a
@@ -227,6 +229,7 @@ class ConfirmConsultation:
                 starts_at=consultation.starts_at,
                 duration_minutes=consultation.duration_minutes,
                 meeting_url=consultation.meeting_url,
+                reply_to=actor.email if actor is not None else None,
             )
         except Exception as exc:  # noqa: BLE001 — see docstring
             logger.error(

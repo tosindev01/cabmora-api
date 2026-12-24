@@ -98,6 +98,7 @@ class ProvisionAccount:
         role: UserRole = UserRole.CUSTOMER,
         phone: str | None = None,
         whatsapp: str | None = None,
+        reply_to: str | None = None,
     ) -> ProvisionedAccount:
         # Before the account, so a misconfigured console does not leave a user
         # row and a spent token behind.
@@ -126,6 +127,9 @@ class ProvisionAccount:
         invite_url = self._invite_url(role, token)
 
         await self._email.send_invite(
-            to=user.email, first_name=user.first_name, invite_url=invite_url
+            to=user.email,
+            first_name=user.first_name,
+            invite_url=invite_url,
+            reply_to=reply_to,
         )
         return ProvisionedAccount(user=user, invite_url=invite_url)

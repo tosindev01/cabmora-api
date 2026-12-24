@@ -109,10 +109,12 @@ class ScheduleConsultation:
             )
         )
 
-        await self._confirm(enquiry, consultation)
+        await self._confirm(enquiry, consultation, actor)
         return consultation
 
-    async def _confirm(self, enquiry: Enquiry, consultation: Consultation) -> None:
+    async def _confirm(
+        self, enquiry: Enquiry, consultation: Consultation, actor: User | None = None
+    ) -> None:
         """Tell the client the moment the slot is taken.
 
         Last, and never fatal: the booking, the status move and the timeline
@@ -139,6 +141,7 @@ class ScheduleConsultation:
                 starts_at=consultation.starts_at,
                 duration_minutes=consultation.duration_minutes,
                 meeting_url=consultation.meeting_url,
+                reply_to=actor.email if actor is not None else None,
             )
         except Exception as exc:  # noqa: BLE001 — see docstring
             logger.error(

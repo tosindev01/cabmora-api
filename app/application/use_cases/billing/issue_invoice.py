@@ -62,10 +62,10 @@ class IssueInvoice:
         # Issuing is the moment the client is asked for money, so it is the
         # moment they are told. Before this, an invoice existed and nobody
         # outside the console had any way to know.
-        await self._announce(issued, project)
+        await self._announce(issued, project, actor)
         return issued
 
-    async def _announce(self, invoice: Invoice, project) -> None:
+    async def _announce(self, invoice: Invoice, project, actor: User | None = None) -> None:
         customer = await self._users.get_by_id(invoice.customer_id)
         if customer is None:
             return
@@ -96,6 +96,15 @@ class IssueInvoice:
             amount=_money(invoice.due_minor, invoice.currency),
             project_title=project.title if project else "your project",
         )
+        creator = (
+            await self._users.get_by_id(project.creator_id)
+            if project is not None and project.creator_id is not None
+            else None
+        )
+        creator_reply_to = (
+            (creator.email if creator is not None and creator.email else None)
+            or (actor.email if actor is not None and actor.email else None)
+        )
         try:
             await self._email.send_invoice_issued(
                 to=customer.email,
@@ -107,6 +116,7 @@ class IssueInvoice:
                 invoice_url=f"{self._base_url}/client/projects/{invoice.project_id}",
                 document=document,
                 bank=self._bank,
+                reply_to=creator_reply_to,
             )
         except Exception:  # noqa: BLE001
             # The invoice is issued and numbered. A failed email is chased by

@@ -8,6 +8,7 @@ from app.domain.entities.enquiry import Enquiry
 from app.domain.entities.enquiry_event import EnquiryEvent, EnquiryEventKind
 from app.application.use_cases.notifications.notifier import Notifier
 from app.domain.repositories.enquiry_repository import EnquiryRepository
+from app.domain.repositories.user_repository import UserRepository
 from app.domain.services.email_sender import EmailSender
 
 logger = logging.getLogger(__name__)
@@ -32,11 +33,15 @@ class SubmitEnquiry:
         email: EmailSender,
         notifier: Notifier,
         notify_email: str | None = None,
+        users: UserRepository | None = None,
+        public_base_url: str | None = None,
     ) -> None:
         self._enquiries = enquiries
         self._email = email
         self._notifier = notifier
         self._notify_email = notify_email
+        self._users = users
+        self._public_base_url = (public_base_url or "").rstrip("/")
 
     async def execute(
         self,
@@ -129,9 +134,25 @@ class SubmitEnquiry:
         provider having a bad afternoon cannot turn a captured lead into a 500
         and a lost customer.
         """
+        # Route creator bookings exclusively to the creator's own personal email
+        # (never to Cabmora's central inbox) and set Reply-To to the creator for the client.
+        target_email = self._notify_email
+        client_reply_to: str | None = None
+        creator_link_url: str | None = None
+        if enquiry.assigned_to is not None and self._users is not None:
+            creator = await self._users.get_by_id(enquiry.assigned_to)
+            if creator is not None and creator.email:
+                target_email = creator.email
+                client_reply_to = creator.email
+                if self._public_base_url:
+                    creator_link_url = f"{self._public_base_url}/bookings/{enquiry.id}"
+
         tasks = [
             self._email.send_enquiry_acknowledgement(
-                to=enquiry.email, name=enquiry.full_name, event_type=enquiry.event_type
+                to=enquiry.email,
+                name=enquiry.full_name,
+                event_type=enquiry.event_type,
+                reply_to=client_reply_to,
             ),
             # The office's bell, independent of the mail above. Addressed to
             # every member of staff rather than to one inbox, which is the whole
@@ -143,10 +164,10 @@ class SubmitEnquiry:
                 message=enquiry.message,
             ),
         ]
-        if self._notify_email:
+        if target_email:
             tasks.append(
                 self._email.send_enquiry_received(
-                    to=self._notify_email,
+                    to=target_email,
                     name=enquiry.full_name,
                     email=enquiry.email,
                     phone=enquiry.phone,
@@ -154,6 +175,8 @@ class SubmitEnquiry:
                     event_date=enquiry.event_date,
                     message=enquiry.message,
                     enquiry_id=enquiry.id,
+                    reply_to=enquiry.email,
+                    link_url=creator_link_url,
                 )
             )
         else:

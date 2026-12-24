@@ -128,15 +128,16 @@ class AddComment:
             )
 
     async def _tell_the_studio(self, project, actor: User, comment: Comment) -> None:
-        # The creator running the shoot where there is one, otherwise whoever
-        # watches the pipeline. Unset means nobody is told, which is a
-        # configuration gap rather than something to invent an address for.
-        to = self._studio_email
+        # Always email the project's creator personal email directly — never Cabmora's central inbox
+        # when a creator owns the project.
         creator: User | None = None
+        to: str | None = None
         if project.creator_id is not None:
             creator = await self._users.get_by_id(project.creator_id)
-            if creator is not None:
+            if creator is not None and creator.email:
                 to = creator.email
+        else:
+            to = self._studio_email
 
         # The bell, before the email and independent of it. Addressed to the
         # creator running the shoot where there is one, and otherwise to the
@@ -156,14 +157,20 @@ class AddComment:
 
         if not to:
             return
+        target_url = (
+            f"{self._public}/projects/{project.id}"
+            if creator is not None
+            else f"{self._admin}/admin/projects/{project.id}"
+        )
         await self._email.send_project_message(
             to=to,
-            recipient_first_name="there",
+            recipient_first_name=(creator.first_name if creator and creator.first_name else "there"),
             from_name=actor.full_name,
             project_title=project.title,
             body=comment.body,
-            url=f"{self._admin}/admin/projects/{project.id}",
+            url=target_url,
             about_a_photograph=comment.asset_id is not None,
+            reply_to=actor.email,
         )
 
     async def _tell_the_client(self, project, actor: User, comment: Comment) -> None:
@@ -172,10 +179,9 @@ class AddComment:
         customer = await self._users.get_by_id(project.customer_id)
         if customer is None:
             return
+        sender_display = actor.full_name or actor.email or "Your Creator"
         await self._notifier.project_message(
-            # As the studio, not as whichever member of staff typed it — the
-            # same reason the email does, below.
-            from_name="Cabmora Media",
+            from_name=sender_display,
             project_id=project.id,
             project_title=project.title,
             body=comment.body,
@@ -185,12 +191,10 @@ class AddComment:
         await self._email.send_project_message(
             to=customer.email,
             recipient_first_name=customer.first_name,
-            # The studio writes as the studio. A client does not know which
-            # member of staff is which, and a name they have never heard
-            # reads like the wrong email.
-            from_name="Cabmora Media",
+            from_name=sender_display,
             project_title=project.title,
             body=comment.body,
             url=f"{self._public}/client/messages",
             about_a_photograph=comment.asset_id is not None,
+            reply_to=actor.email,
         )
