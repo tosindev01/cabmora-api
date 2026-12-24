@@ -1,0 +1,16 @@
+Welcome, {{ first_name }}.
+
+{% if is_creator %}
+Your Cabmora Flow creator workspace{% if studio_name %} for {{ studio_name }}{% endif %} is live and ready.
+{% if plan_name %}You're starting on Cabmora Flow {{ plan_name }} with your 30-day free trial.{% endif %}
+
+Open your Creator Dashboard:
+{{ dashboard_url }}
+{% else %}
+Your Cabmora client account is active. You can track bookings, review galleries, message your creator, and manage invoices in one place.
+
+Open your Client Portal:
+{{ dashboard_url }}
+{% endif %}
+
+Need help? Reply to {{ support_email }}.

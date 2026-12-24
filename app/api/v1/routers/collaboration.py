@@ -3090,7 +3090,29 @@ async def request_community_collaboration(
         )
     )
     await session.commit()
-    return await _load_community_feed(session, storage)
+    try:
+        target_user = (
+            await session.get(UserModel, body.target_creator_id)
+            if body.target_creator_id
+            else None
+        )
+        if target_user and target_user.email and str(target_user.id) != str(actor.id):
+            base_url = get_settings().public_base_url.rstrip("/")
+            await get_email_sender().send_collaboration_request(
+                to=target_user.email,
+                recipient_first_name=target_user.first_name or "there",
+                requester_name=actor.full_name or actor.email,
+                requester_role=body.requester_role,
+                project_title=body.project_title,
+                proposed_role=body.proposed_role,
+                proposed_date=body.proposed_date,
+                budget_or_split=body.budget_or_split,
+                message=body.message,
+                community_url=f"{base_url}/community",
+            )
+    except Exception:
+        pass
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
 
 
 @router.post(
@@ -3108,7 +3130,37 @@ async def respond_community_collaboration(
     if col is not None:
         col.status = "accepted" if body.action == "accept" else "declined"
         await session.commit()
-    return await _load_community_feed(session, storage)
+        try:
+            all_users = list(await session.scalars(select(UserModel)))
+            req_name_lower = (col.requester_name or "").strip().lower()
+            requester_user = next(
+                (
+                    u
+                    for u in all_users
+                    if f"{u.first_name} {u.last_name}".strip().lower() == req_name_lower
+                    or (u.email or "").strip().lower() == req_name_lower
+                ),
+                None,
+            )
+            if requester_user and requester_user.email and str(requester_user.id) != str(actor.id):
+                base_url = get_settings().public_base_url.rstrip("/")
+                comm_path = (
+                    "/client/community"
+                    if requester_user.role == UserRole.CUSTOMER.value
+                    else "/community"
+                )
+                await get_email_sender().send_collaboration_response(
+                    to=requester_user.email,
+                    recipient_first_name=requester_user.first_name or "there",
+                    creator_name=actor.full_name or col.target_creator_name or "A creator",
+                    project_title=col.project_title,
+                    proposed_role=col.proposed_role,
+                    status=col.status,
+                    community_url=f"{base_url}{comm_path}",
+                )
+        except Exception:
+            pass
+    return await _load_community_feed(session, storage, viewer_id=str(actor.id))
 
 
 # ── Creator Studio Team Management Endpoints (Postgres) ─────────────────────

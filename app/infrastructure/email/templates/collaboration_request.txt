@@ -1,0 +1,14 @@
+Hi {{ recipient_first_name }},
+
+{{ requester_name }} ({{ requester_role }}) sent you a collaboration proposal on Cabmora Community referencing "{{ project_title }}".
+
+{% if proposed_role %}Proposed Role: {{ proposed_role }}{% endif %}
+{% if proposed_date %}Target Date: {{ proposed_date }}{% endif %}
+{% if budget_or_split %}Budget / Split: {{ budget_or_split }}{% endif %}
+{% if message %}
+Message:
+{{ message }}
+{% endif %}
+
+Review and accept or decline in Cabmora Community:
+{{ community_url }}

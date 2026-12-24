@@ -1,0 +1,45 @@
+{% extends "_layout.html" %}
+
+{% block content %}
+  <p style="margin:0 0 20px 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:10px; letter-spacing:3px; text-transform:uppercase; color:#c9a86a; font-weight:600;">
+    {% if is_creator %}Cabmora Flow Studio{% else %}Welcome to Cabmora{% endif %}
+  </p>
+
+  <h1 class="h1" style="margin:0 0 22px 0; font-family:'Playfair Display',Georgia,'Times New Roman',serif; font-size:31px; line-height:1.22; color:#111111; font-weight:400;">
+    Welcome, {{ first_name }}.
+  </h1>
+
+  {% if is_creator %}
+    <p style="margin:0 0 18px 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:15px; line-height:1.75; color:#111111;">
+      Your Cabmora Flow creator workspace{% if studio_name %} for <strong>{{ studio_name }}</strong>{% endif %} is live and ready.
+      {% if plan_name %}You&rsquo;re starting on <strong>Cabmora Flow {{ plan_name }}</strong> with full access to your 30-day free trial.{% endif %}
+    </p>
+
+    <p style="margin:0 0 30px 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:15px; line-height:1.75; color:#111111;">
+      Create projects, share private proofing galleries, issue branded invoices, collaborate with other verified creators, and ask Cabmora AI to help manage your shoots &mdash; all from one dashboard.
+    </p>
+  {% else %}
+    <p style="margin:0 0 18px 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:15px; line-height:1.75; color:#111111;">
+      Your Cabmora client account is active. You can follow your bookings, review private photo and film galleries, message your creator directly, and manage invoices in one place.
+    </p>
+  {% endif %}
+
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" class="btn" style="margin:0 0 30px 0;">
+    <tr><td align="center" bgcolor="#c9a86a" style="background-color:#c9a86a;">
+      <a href="{{ dashboard_url }}"
+         style="display:inline-block; padding:17px 40px; font-family:Jost,Helvetica,Arial,sans-serif; font-size:12px; letter-spacing:2px; text-transform:uppercase; font-weight:600; color:#0e0c0a; text-decoration:none;">
+        {% if is_creator %}Open Creator Dashboard{% else %}Open Client Portal{% endif %}
+      </a>
+    </td></tr>
+  </table>
+
+  <p style="margin:0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:13px; line-height:1.7; color:#111111; opacity:0.6;">
+    Need help getting started? Reply to this email anytime and our team will be happy to assist.
+  </p>
+{% endblock %}
+
+{% block footer_note %}
+  <p style="margin:14px 0 0 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:11px; line-height:1.7; color:#111111; opacity:0.45;">
+    You&rsquo;re receiving this because you created an account on Cabmora Flow.
+  </p>
+{% endblock %}

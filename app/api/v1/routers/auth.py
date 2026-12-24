@@ -22,6 +22,7 @@ from app.api.deps import (
     get_update_profile,
     CurrentUserDep,
     get_accept_invite,
+    get_email_sender,
     get_request_password_reset,
     get_reset_password,
     get_login_user,
@@ -137,16 +138,18 @@ async def register(
         password=body.password,
         account_type=body.account_type,
     )
+    plan_label: str | None = None
+    studio_title = (body.studio_name or "").strip()
     if user.role is UserRole.CREATOR:
         # Immediately provision the creator's Cabmora Flow subscription (30-day free trial
         # or chosen plan tier) — no manual admin approval required.
-        await get_or_create_creator_subscription(
+        sub_row = await get_or_create_creator_subscription(
             session,
             str(user.id),
             preferred_plan_code=body.plan_code,
             billing_cycle=body.billing_cycle,
         )
-        studio_title = (body.studio_name or "").strip()
+        plan_label = (body.plan_code or getattr(sub_row, "plan_code", None) or "Starter").title()
         if studio_title:
             try:
                 repo = SqlAlchemyCreatorStudioRepository(session)
@@ -164,6 +167,20 @@ async def register(
                 )
             except Exception:
                 logger.warning("Could not pre-seed studio name for creator %s", user.id, exc_info=True)
+    # Send branded welcome email (never blocks account registration if email fails)
+    try:
+        base_url = get_settings().public_base_url.rstrip("/")
+        is_creator = user.role is UserRole.CREATOR
+        await get_email_sender().send_welcome_email(
+            to=user.email,
+            first_name=user.first_name or "there",
+            is_creator=is_creator,
+            studio_name=studio_title or None,
+            plan_name=plan_label,
+            dashboard_url=f"{base_url}/dashboard" if is_creator else f"{base_url}/client",
+        )
+    except Exception:
+        logger.warning("Could not send welcome email to %s", user.email, exc_info=True)
     return _to_user_response(user)
 
 

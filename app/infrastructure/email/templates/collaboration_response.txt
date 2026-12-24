@@ -1,0 +1,6 @@
+Hi {{ recipient_first_name }},
+
+{{ creator_name }} has {{ status }} your collaboration request{% if proposed_role %} for "{{ proposed_role }}"{% endif %} on "{{ project_title }}".
+
+Open Cabmora Community:
+{{ community_url }}

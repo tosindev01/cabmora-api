@@ -451,3 +451,152 @@ def render_enquiry_acknowledgement(
         html=_env.get_template("enquiry_ack.html").render(context),
         text=_env.get_template("enquiry_ack.txt").render(context),
     )
+
+
+def render_welcome_email(
+    *,
+    first_name: str,
+    is_creator: bool,
+    studio_name: str | None,
+    plan_name: str | None,
+    dashboard_url: str,
+    support_email: str,
+) -> RenderedEmail:
+    subject = (
+        "Welcome to Cabmora Flow — your studio is ready"
+        if is_creator
+        else "Welcome to Cabmora — your client portal is ready"
+    )
+    context = {
+        "subject": subject,
+        "preheader": (
+            "Your creator workspace is active with your 30-day free trial."
+            if is_creator
+            else "Access your bookings, galleries, messages, and invoices in one place."
+        ),
+        "first_name": first_name or "there",
+        "is_creator": is_creator,
+        "studio_name": studio_name or "",
+        "plan_name": plan_name or "",
+        "dashboard_url": dashboard_url,
+        "support_email": support_email,
+    }
+    return RenderedEmail(
+        subject=subject,
+        html=_env.get_template("welcome_account.html").render(context),
+        text=_env.get_template("welcome_account.txt").render(context),
+    )
+
+
+def render_collaboration_request(
+    *,
+    recipient_first_name: str,
+    requester_name: str,
+    requester_role: str,
+    project_title: str,
+    proposed_role: str,
+    proposed_date: str,
+    budget_or_split: str,
+    message: str,
+    community_url: str,
+    support_email: str,
+) -> RenderedEmail:
+    subject = f"New collaboration request from {requester_name} — Cabmora Community"
+    context = {
+        "subject": subject,
+        "preheader": f"{requester_name} proposed {proposed_role or 'a collaboration'} on {project_title}.",
+        "recipient_first_name": recipient_first_name or "there",
+        "requester_name": requester_name,
+        "requester_role": requester_role.title(),
+        "project_title": project_title,
+        "proposed_role": proposed_role,
+        "proposed_date": proposed_date,
+        "budget_or_split": budget_or_split,
+        "message": message,
+        "community_url": community_url,
+        "support_email": support_email,
+    }
+    return RenderedEmail(
+        subject=subject,
+        html=_env.get_template("collaboration_request.html").render(context),
+        text=_env.get_template("collaboration_request.txt").render(context),
+    )
+
+
+def render_collaboration_response(
+    *,
+    recipient_first_name: str,
+    creator_name: str,
+    project_title: str,
+    proposed_role: str,
+    status: str,
+    community_url: str,
+    support_email: str,
+) -> RenderedEmail:
+    subject = f"{creator_name} {status} your collaboration request — Cabmora Community"
+    context = {
+        "subject": subject,
+        "preheader": f"Your proposal for {project_title} was {status}.",
+        "recipient_first_name": recipient_first_name or "there",
+        "creator_name": creator_name,
+        "project_title": project_title,
+        "proposed_role": proposed_role,
+        "status": status,
+        "community_url": community_url,
+        "support_email": support_email,
+    }
+    return RenderedEmail(
+        subject=subject,
+        html=_env.get_template("collaboration_response.html").render(context),
+        text=_env.get_template("collaboration_response.txt").render(context),
+    )
+
+
+def render_issue_notification(
+    *,
+    recipient_first_name: str,
+    reference_number: str,
+    category: str,
+    summary: str,
+    status_label: str,
+    resolution: str | None,
+    portal_url: str | None,
+    support_email: str,
+    is_admin_alert: bool = False,
+    is_status_update: bool = False,
+    reporter_name: str = "",
+    reporter_email: str = "",
+    detail: str | None = None,
+) -> RenderedEmail:
+    if is_admin_alert:
+        subject = f"New issue reported [{reference_number}] — {summary}"
+        preheader = f"{reporter_name} ({category}): {summary}"
+    elif is_status_update:
+        subject = f"Update on report {reference_number}: {status_label} — Cabmora Flow"
+        preheader = f"Your reported issue is now {status_label}."
+    else:
+        subject = f"We received your report [{reference_number}] — Cabmora Flow"
+        preheader = f"Reference {reference_number} has been logged for review."
+
+    context = {
+        "subject": subject,
+        "preheader": preheader,
+        "recipient_first_name": recipient_first_name or "there",
+        "reference_number": reference_number,
+        "category": category or "General",
+        "summary": summary,
+        "status_label": status_label,
+        "resolution": resolution or "",
+        "portal_url": portal_url or "",
+        "support_email": support_email,
+        "is_admin_alert": is_admin_alert,
+        "is_status_update": is_status_update,
+        "reporter_name": reporter_name,
+        "reporter_email": reporter_email,
+        "detail": detail or "",
+    }
+    return RenderedEmail(
+        subject=subject,
+        html=_env.get_template("issue_notification.html").render(context),
+        text=_env.get_template("issue_notification.txt").render(context),
+    )

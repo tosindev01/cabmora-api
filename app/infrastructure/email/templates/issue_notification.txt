@@ -1,0 +1,28 @@
+{% if is_admin_alert %}
+New issue reported by {{ reporter_name }} ({{ reporter_email }}).
+{% elif is_status_update %}
+Hi {{ recipient_first_name }},
+
+Your reported issue {{ reference_number }} has been updated to: {{ status_label }}.
+{% else %}
+Hi {{ recipient_first_name }},
+
+We've received your reported issue and logged it under reference {{ reference_number }}.
+{% endif %}
+
+Reference: {{ reference_number }}
+Category: {{ category }}
+Status: {{ status_label }}
+Summary: {{ summary }}
+{% if detail %}
+Details:
+{{ detail }}
+{% endif %}
+{% if resolution %}
+Support Update:
+{{ resolution }}
+{% endif %}
+{% if portal_url %}
+View in Cabmora Flow:
+{{ portal_url }}
+{% endif %}

@@ -1,0 +1,30 @@
+{% extends "_layout.html" %}
+
+{% block content %}
+  <p style="margin:0 0 20px 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:10px; letter-spacing:3px; text-transform:uppercase; color:#c9a86a; font-weight:600;">
+    Collaboration Update
+  </p>
+
+  <h1 class="h1" style="margin:0 0 22px 0; font-family:'Playfair Display',Georgia,'Times New Roman',serif; font-size:29px; line-height:1.22; color:#111111; font-weight:400;">
+    {{ creator_name }} {{ status }} your collaboration request.
+  </h1>
+
+  <p style="margin:0 0 26px 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:15px; line-height:1.75; color:#111111;">
+    Hi {{ recipient_first_name }}, <strong>{{ creator_name }}</strong> has <strong>{{ status }}</strong> your proposal{% if proposed_role %} for <strong>{{ proposed_role }}</strong>{% endif %} on <strong>{{ project_title }}</strong>.
+  </p>
+
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" class="btn" style="margin:0 0 24px 0;">
+    <tr><td align="center" bgcolor="#c9a86a" style="background-color:#c9a86a;">
+      <a href="{{ community_url }}"
+         style="display:inline-block; padding:17px 38px; font-family:Jost,Helvetica,Arial,sans-serif; font-size:12px; letter-spacing:2px; text-transform:uppercase; font-weight:600; color:#0e0c0a; text-decoration:none;">
+        Open Cabmora Community
+      </a>
+    </td></tr>
+  </table>
+{% endblock %}
+
+{% block footer_note %}
+  <p style="margin:14px 0 0 0; font-family:Jost,Helvetica,Arial,sans-serif; font-size:11px; line-height:1.7; color:#111111; opacity:0.45;">
+    Sent via Cabmora Community Collaboration Desk.
+  </p>
+{% endblock %}

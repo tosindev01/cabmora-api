@@ -77,3 +77,17 @@ class PreferenceAwareEmailSender(EmailSender):
 
     async def send_enquiry_acknowledgement(self, **kwargs) -> None:
         await self._inner.send_enquiry_acknowledgement(**kwargs)
+
+    async def send_welcome_email(self, **kwargs) -> None:
+        await self._inner.send_welcome_email(**kwargs)
+
+    async def send_collaboration_request(self, *, to: str, **kwargs) -> None:
+        if await self._wanted(to, NotificationKind.MESSAGES):
+            await self._inner.send_collaboration_request(to=to, **kwargs)
+
+    async def send_collaboration_response(self, *, to: str, **kwargs) -> None:
+        if await self._wanted(to, NotificationKind.MESSAGES):
+            await self._inner.send_collaboration_response(to=to, **kwargs)
+
+    async def send_issue_notification(self, **kwargs) -> None:
+        await self._inner.send_issue_notification(**kwargs)

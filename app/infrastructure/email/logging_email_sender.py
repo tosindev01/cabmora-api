@@ -167,3 +167,79 @@ class LoggingEmailSender(EmailSender):
             "(not delivered — logging sender)",
             to, starts_at.isoformat(), duration_minutes, meeting_url or "none",
         )
+
+    async def send_welcome_email(
+        self,
+        *,
+        to: str,
+        first_name: str,
+        is_creator: bool,
+        studio_name: str | None = None,
+        plan_name: str | None = None,
+        dashboard_url: str,
+    ) -> None:
+        logger.info(
+            "[email:welcome] to=%s name=%s creator=%s studio=%s plan=%s url=%s "
+            "(not delivered — logging sender)",
+            to, first_name, is_creator, studio_name or "", plan_name or "", dashboard_url,
+        )
+
+    async def send_collaboration_request(
+        self,
+        *,
+        to: str,
+        recipient_first_name: str,
+        requester_name: str,
+        requester_role: str,
+        project_title: str,
+        proposed_role: str,
+        proposed_date: str,
+        budget_or_split: str,
+        message: str,
+        community_url: str,
+    ) -> None:
+        logger.info(
+            "[email:collab-request] to=%s from=%s project=%s role=%s "
+            "(not delivered — logging sender)",
+            to, requester_name, project_title, proposed_role,
+        )
+
+    async def send_collaboration_response(
+        self,
+        *,
+        to: str,
+        recipient_first_name: str,
+        creator_name: str,
+        project_title: str,
+        proposed_role: str,
+        status: str,
+        community_url: str,
+    ) -> None:
+        logger.info(
+            "[email:collab-response] to=%s creator=%s project=%s status=%s "
+            "(not delivered — logging sender)",
+            to, creator_name, project_title, status,
+        )
+
+    async def send_issue_notification(
+        self,
+        *,
+        to: str,
+        recipient_first_name: str,
+        reference_number: str,
+        category: str,
+        summary: str,
+        status_label: str,
+        resolution: str | None = None,
+        portal_url: str | None = None,
+        is_admin_alert: bool = False,
+        is_status_update: bool = False,
+        reporter_name: str = "",
+        reporter_email: str = "",
+        detail: str | None = None,
+    ) -> None:
+        logger.info(
+            "[email:issue] to=%s ref=%s status=%s admin_alert=%s update=%s "
+            "(not delivered — logging sender)",
+            to, reference_number, status_label, is_admin_alert, is_status_update,
+        )

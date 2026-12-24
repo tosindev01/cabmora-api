@@ -20,6 +20,10 @@ from app.infrastructure.email.renderer import (
     render_gallery_ready,
     render_invoice_issued,
     render_password_reset,
+    render_welcome_email,
+    render_collaboration_request,
+    render_collaboration_response,
+    render_issue_notification,
 )
 
 logger = logging.getLogger(__name__)
@@ -403,4 +407,124 @@ class MailtrapEmailSender(EmailSender):
             message=message,
             category="invite",
             recovery=f"Invite link (send manually if needed): {invite_url}",
+        )
+
+    async def send_welcome_email(
+        self,
+        *,
+        to: str,
+        first_name: str,
+        is_creator: bool,
+        studio_name: str | None = None,
+        plan_name: str | None = None,
+        dashboard_url: str,
+    ) -> None:
+        await self._deliver(
+            to=to,
+            message=render_welcome_email(
+                first_name=first_name,
+                is_creator=is_creator,
+                studio_name=studio_name,
+                plan_name=plan_name,
+                dashboard_url=dashboard_url,
+                support_email=self._support_email,
+            ),
+            category="welcome_account",
+            recovery="",
+        )
+
+    async def send_collaboration_request(
+        self,
+        *,
+        to: str,
+        recipient_first_name: str,
+        requester_name: str,
+        requester_role: str,
+        project_title: str,
+        proposed_role: str,
+        proposed_date: str,
+        budget_or_split: str,
+        message: str,
+        community_url: str,
+    ) -> None:
+        await self._deliver(
+            to=to,
+            message=render_collaboration_request(
+                recipient_first_name=recipient_first_name,
+                requester_name=requester_name,
+                requester_role=requester_role,
+                project_title=project_title,
+                proposed_role=proposed_role,
+                proposed_date=proposed_date,
+                budget_or_split=budget_or_split,
+                message=message,
+                community_url=community_url,
+                support_email=self._support_email,
+            ),
+            category="collaboration_request",
+            recovery=f"Community link: {community_url}",
+        )
+
+    async def send_collaboration_response(
+        self,
+        *,
+        to: str,
+        recipient_first_name: str,
+        creator_name: str,
+        project_title: str,
+        proposed_role: str,
+        status: str,
+        community_url: str,
+    ) -> None:
+        await self._deliver(
+            to=to,
+            message=render_collaboration_response(
+                recipient_first_name=recipient_first_name,
+                creator_name=creator_name,
+                project_title=project_title,
+                proposed_role=proposed_role,
+                status=status,
+                community_url=community_url,
+                support_email=self._support_email,
+            ),
+            category="collaboration_response",
+            recovery=f"Community link: {community_url}",
+        )
+
+    async def send_issue_notification(
+        self,
+        *,
+        to: str,
+        recipient_first_name: str,
+        reference_number: str,
+        category: str,
+        summary: str,
+        status_label: str,
+        resolution: str | None = None,
+        portal_url: str | None = None,
+        is_admin_alert: bool = False,
+        is_status_update: bool = False,
+        reporter_name: str = "",
+        reporter_email: str = "",
+        detail: str | None = None,
+    ) -> None:
+        await self._deliver(
+            to=to,
+            message=render_issue_notification(
+                recipient_first_name=recipient_first_name,
+                reference_number=reference_number,
+                category=category,
+                summary=summary,
+                status_label=status_label,
+                resolution=resolution,
+                portal_url=portal_url,
+                support_email=self._support_email,
+                is_admin_alert=is_admin_alert,
+                is_status_update=is_status_update,
+                reporter_name=reporter_name,
+                reporter_email=reporter_email,
+                detail=detail,
+            ),
+            category="issue_notification",
+            recovery=f"Issue {reference_number} is saved in the database.",
         )
