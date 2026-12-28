@@ -89,3 +89,10 @@ from app.infrastructure.models.creator_extras import (  # noqa: F401
     CreatorWatermarkSettingModel,
     GalleryFavoriteModel,
 )
+from app.infrastructure.models.partnerships import (  # noqa: F401
+    CollaborationActivityModel,
+    CollaborationFileModel,
+    CollaborationMessageModel,
+    CollaborationPaymentModel,
+    CreatorCollaborationModel,
+)

@@ -20,6 +20,7 @@ from app.api.v1.routers import (  # noqa: E402 — must follow the line above
     admin,
     auth,
     call_signaling,
+    collaborate,
     collaboration,
     enquiries,
     enquiries_admin,
@@ -273,6 +274,7 @@ def create_app() -> FastAPI:
     app.include_router(media.library_router, prefix="/api/v1")
     app.include_router(comments.router, prefix="/api/v1")
     app.include_router(collaboration.router, prefix="/api/v1")
+    app.include_router(collaborate.router, prefix="/api/v1")
     app.include_router(call_signaling.router, prefix="/api/v1")
     app.include_router(reports.router, prefix="/api/v1")
     app.include_router(creators.router, prefix="/api/v1")

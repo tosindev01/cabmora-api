@@ -30,6 +30,10 @@ from app.infrastructure.models.creator_studio import CreatorStudioModel
 from app.infrastructure.models.enquiry import EnquiryModel
 from app.infrastructure.models.expense import CreatorExpenseModel
 from app.infrastructure.models.invoice import InvoiceLineItemModel, InvoiceModel, PaymentModel
+from app.infrastructure.models.partnerships import (
+    CollaborationPaymentModel,
+    CreatorCollaborationModel,
+)
 from app.infrastructure.models.project import ProjectModel
 from app.infrastructure.models.user import UserModel
 
@@ -375,7 +379,32 @@ async def get_creator_reports(
                 )
             )
 
-    # Expenses logged by creator
+    # Collaboration Income received as collaborator within this period
+    collab_income_rows = list(
+        await session.scalars(
+            select(CollaborationPaymentModel)
+            .where(
+                CollaborationPaymentModel.payee_id == str(actor.id),
+                CollaborationPaymentModel.paid_at >= since,
+            )
+            .order_by(desc(CollaborationPaymentModel.paid_at))
+        )
+    )
+    collab_titles: dict[str, str] = {}
+    if collab_income_rows:
+        c_ids = {cp.collaboration_id for cp in collab_income_rows}
+        c_rows = list(
+            await session.scalars(
+                select(CreatorCollaborationModel).where(
+                    CreatorCollaborationModel.id.in_(c_ids)
+                )
+            )
+        )
+        collab_titles = {c.id: c.title for c in c_rows}
+        for cp in collab_income_rows:
+            total_income_minor += int(cp.amount_minor or 0)
+
+    # Expenses logged by creator (includes Collaborator Payouts recorded in Collaborate)
     exp_stmt = (
         select(CreatorExpenseModel)
         .where(
@@ -426,6 +455,10 @@ async def get_creator_reports(
             int(p.amount_minor)
             for p in period_payments
             if (dt := _aware(p.created_at)) is not None and b_start <= dt < b_end
+        ) + sum(
+            int(cp.amount_minor or 0)
+            for cp in collab_income_rows
+            if (dt := _aware(cp.paid_at)) is not None and b_start <= dt < b_end
         )
         outflow = sum(
             int(e.amount_minor)
@@ -462,6 +495,21 @@ async def get_creator_reports(
                 f"{(proj_obj.title if proj_obj and proj_obj.title else 'Client Invoice')} ({method_label})",
                 inv_ref,
                 int(pay.amount_minor or 0),
+            )
+        )
+    for cp in collab_income_rows:
+        dt = _aware(cp.paid_at) or now
+        c_title = collab_titles.get(cp.collaboration_id, "Creator Collaboration")
+        kind_label = (cp.kind or "payment").replace("_", " ").title()
+        raw_cf.append(
+            (
+                dt,
+                "in",
+                f"cf-collab-in-{cp.id}",
+                "Collaboration Income",
+                f"{c_title} ({kind_label})",
+                cp.reference or f"COL-{cp.id[:8].upper()}",
+                int(cp.amount_minor or 0),
             )
         )
     for exp in expense_rows:
@@ -558,6 +606,26 @@ async def get_creator_reports(
                     amount_minor=int(pay.amount_minor or 0),
                 ),
                 pay.status == "confirmed",
+            )
+        )
+
+    for cp in collab_income_rows:
+        ts = _aware(cp.paid_at) or now
+        c_title = collab_titles.get(cp.collaboration_id, "Creator Collaboration")
+        activity_items.append(
+            (
+                ts,
+                DailyActivityItemDto(
+                    id=f"collab-pay-{cp.id}",
+                    date_label=ts.strftime("%a, %-d %b %Y"),
+                    timestamp_iso=ts.isoformat(),
+                    kind="income",
+                    title=f"Collaboration {cp.kind.replace('_', ' ').title()} Received",
+                    detail=f"{c_title} • {(cp.method or 'bank_transfer').replace('_', ' ').title()}",
+                    status="completed" if cp.status == "confirmed" else "ongoing",
+                    amount_minor=int(cp.amount_minor or 0),
+                ),
+                cp.status == "confirmed",
             )
         )
 
