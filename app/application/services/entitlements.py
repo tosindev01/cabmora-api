@@ -440,8 +440,8 @@ async def resolve_entitlements(
     is_admin = user_role in (UserRole.ADMIN, "admin")
 
     if sub.status == "trialing":
-        trial_tier = plans_by_code.get(promo.trial_feature_tier) or plans_by_code.get("business") or plan
-        effective_plan = trial_tier
+        # Match the creator's exact selected subscription plan throughout their trial.
+        effective_plan = plan
         if sub.trial_ends_at is not None:
             ends = sub.trial_ends_at if sub.trial_ends_at.tzinfo else sub.trial_ends_at.replace(tzinfo=timezone.utc)
             delta_secs = (ends - now).total_seconds()

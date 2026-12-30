@@ -941,11 +941,7 @@ async def admin_subscriptions_overview(
         elif sub.status == "canceled":
             canceled += 1
 
-        effective_plan = (
-            plans_by_code.get(promo.trial_feature_tier) or plan
-            if sub.status == "trialing"
-            else plan
-        )
+        effective_plan = plan
 
         subscribers.append(
             AdminSubscriberRowDto(
