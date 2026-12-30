@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     #: of a real backend with no credentials.
     email_backend: str = "logging"
     resend_api_key: str | None = None
-    resend_sender: str = "onboarding@resend.dev"
+    resend_sender: str = "hello@cabmoramedia.com"
     resend_sender_name: str = "Cabmora Flow"
     mailtrap_api_token: str | None = None
     #: The From address. Must be on a domain Mailtrap has verified: two DKIM
@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     #: `cabmora.com` is not a registered domain and must never appear here.
     #: Until verification completes the only sender that works is Mailtrap's
     #: demo domain, which delivers solely to the account owner.
-    mailtrap_sender: str = "onboarding@resend.dev"
+    mailtrap_sender: str = "hello@cabmoramedia.com"
     mailtrap_sender_name: str = "Cabmora Flow"
     #: Printed in every footer and set as Reply-To. Deliberately not derived
     #: from `mailtrap_sender`: the From address is constrained by what the
@@ -269,6 +269,9 @@ class Settings(BaseSettings):
         # so setting RESEND_API_KEY in Railway or .env enables live email delivery immediately.
         if (self.resend_api_key or "").strip():
             self.email_backend = "resend"
+            # Replace Resend's sandbox sender with our verified domain so emails deliver to all recipients.
+            if (self.resend_sender or "").strip().lower() in ("", "onboarding@resend.dev"):
+                self.resend_sender = "hello@cabmoramedia.com"
         elif (self.mailtrap_api_token or "").strip():
             self.email_backend = "mailtrap"
 
