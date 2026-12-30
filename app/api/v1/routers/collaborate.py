@@ -1082,7 +1082,7 @@ async def create_collaboration(
     # Notify invited creator directly at their personal email with Reply-To set to lead creator
     try:
         sender = get_email_sender()
-        base_url = (get_settings().frontend_url or "").rstrip("/")
+        base_url = (get_settings().public_base_url or "").rstrip("/")
         await sender.send_collaboration_request(
             to=target_user.email,
             recipient_first_name=target_user.first_name or "Creator",
@@ -1367,7 +1367,7 @@ async def respond_to_collaboration(
     try:
         lead_user = await session.get(UserModel, collab.lead_creator_id)
         if lead_user:
-            base_url = (get_settings().frontend_url or "").rstrip("/")
+            base_url = (get_settings().public_base_url or "").rstrip("/")
             await get_email_sender().send_collaboration_response(
                 to=lead_user.email,
                 recipient_first_name=lead_user.first_name or "Creator",
