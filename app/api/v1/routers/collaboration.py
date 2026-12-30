@@ -935,12 +935,17 @@ async def get_my_briefing(
     referrals = await _load_live_referrals(session, str(actor.id), actor.first_name)
 
     # Next upcoming real project strictly scoped to this user
+    today_utc = datetime.now(timezone.utc).date()
     if scoped_ids is None:
         active_projs = list(
             await session.scalars(
                 select(ProjectModel)
-                .where(ProjectModel.stage.notin_(["delivered", "closed"]))
-                .order_by(ProjectModel.deadline.asc().nulls_last(), ProjectModel.event_date.asc().nulls_last(), desc(ProjectModel.created_at))
+                .where(
+                    ProjectModel.stage.notin_(["delivered", "closed"]),
+                    ProjectModel.event_date.is_not(None),
+                    ProjectModel.event_date >= today_utc,
+                )
+                .order_by(ProjectModel.event_date.asc(), desc(ProjectModel.created_at))
                 .limit(1)
             )
         )
@@ -951,8 +956,10 @@ async def get_my_briefing(
                 .where(
                     ProjectModel.id.in_(scoped_ids),
                     ProjectModel.stage.notin_(["delivered", "closed"]),
+                    ProjectModel.event_date.is_not(None),
+                    ProjectModel.event_date >= today_utc,
                 )
-                .order_by(ProjectModel.deadline.asc().nulls_last(), ProjectModel.event_date.asc().nulls_last(), desc(ProjectModel.created_at))
+                .order_by(ProjectModel.event_date.asc(), desc(ProjectModel.created_at))
                 .limit(1)
             )
         )
