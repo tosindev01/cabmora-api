@@ -90,6 +90,21 @@ class CreatorCustomerCreateRequest(BaseModel):
     phone: str | None = Field(default=None, max_length=50)
 
 
+class ProjectClientInviteRequest(BaseModel):
+    email: EmailStr | None = None
+    first_name: str | None = Field(default=None, max_length=100)
+    last_name: str | None = Field(default=None, max_length=100)
+
+
+class ProjectClientInviteResponse(BaseModel):
+    customer_id: UUID
+    full_name: str
+    email: str
+    invite_url: str
+    link_kind: str  # "invite" | "portal"
+    already_existed: bool = False
+
+
 class CreatorCustomerCreateResponse(BaseModel):
     id: UUID
     full_name: str
@@ -622,3 +637,103 @@ async def creator_change_stage(
 ) -> ProjectResponse:
     project = await use_case.execute(project_id, actor, body.stage)
     return _to_response(project, await _names_for(users, project))
+
+
+@creator_router.post("/{project_id}/client-invite", response_model=ProjectClientInviteResponse)
+async def creator_assign_client_and_invite(
+    project_id: UUID,
+    body: ProjectClientInviteRequest,
+    actor: CurrentStaffDep,
+    get_project: Annotated[GetProject, Depends(get_get_project)],
+    update_project: Annotated[UpdateProject, Depends(get_update_project)],
+    provision: Annotated[ProvisionAccount, Depends(get_provision_account)],
+    users: UserRepoDep = None,  # type: ignore[assignment]
+) -> ProjectClientInviteResponse:
+    """Attach a client email to a project (e.g. created with 'Decide later') and return a copyable invite link."""
+    project, _events = await get_project.execute(project_id, actor)
+    base_url = (get_settings().public_base_url or "").rstrip("/")
+
+    if body.email is not None:
+        clean_email = str(body.email).strip().lower()
+        existing = await users.get_by_email(clean_email)
+        if existing is not None:
+            if existing.role is not UserRole.CUSTOMER:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="That email belongs to a creator or staff account, not a client account.",
+                )
+            if project.customer_id != existing.id:
+                await update_project.execute(project_id, actor, {"customer_id": existing.id})
+            if existing.hashed_password is None:
+                invite_url = await provision.reissue_invite(existing, reply_to=actor.email)
+                return ProjectClientInviteResponse(
+                    customer_id=existing.id,
+                    full_name=existing.full_name,
+                    email=existing.email,
+                    invite_url=invite_url,
+                    link_kind="invite",
+                    already_existed=True,
+                )
+            return ProjectClientInviteResponse(
+                customer_id=existing.id,
+                full_name=existing.full_name,
+                email=existing.email,
+                invite_url=f"{base_url}/client/projects/{project_id}" if base_url else f"/client/projects/{project_id}",
+                link_kind="portal",
+                already_existed=True,
+            )
+
+        # Derive friendly fallback names from email prefix when only email is entered
+        local_part = clean_email.split("@")[0].replace(".", " ").replace("_", " ").replace("-", " ")
+        tokens = [t.capitalize() for t in local_part.split() if t]
+        first = (body.first_name or "").strip() or (tokens[0] if tokens else "Client")
+        last = (body.last_name or "").strip() or (
+            " ".join(tokens[1:]) if len(tokens) > 1 else "Guest"
+        )
+        provisioned = await provision.execute(
+            email=clean_email,
+            first_name=first,
+            last_name=last,
+            role=UserRole.CUSTOMER,
+            reply_to=actor.email,
+        )
+        await update_project.execute(project_id, actor, {"customer_id": provisioned.user.id})
+        return ProjectClientInviteResponse(
+            customer_id=provisioned.user.id,
+            full_name=provisioned.user.full_name,
+            email=provisioned.user.email,
+            invite_url=provisioned.invite_url,
+            link_kind="invite",
+            already_existed=False,
+        )
+
+    # No email provided: reissue/retrieve link for the currently assigned client
+    if project.customer_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter a client email address first to generate an invite link.",
+        )
+    assigned = await users.get_by_id(project.customer_id)
+    if assigned is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assigned client account was not found.",
+        )
+    if assigned.hashed_password is None:
+        invite_url = await provision.reissue_invite(assigned, reply_to=actor.email)
+        return ProjectClientInviteResponse(
+            customer_id=assigned.id,
+            full_name=assigned.full_name,
+            email=assigned.email,
+            invite_url=invite_url,
+            link_kind="invite",
+            already_existed=True,
+        )
+    return ProjectClientInviteResponse(
+        customer_id=assigned.id,
+        full_name=assigned.full_name,
+        email=assigned.email,
+        invite_url=f"{base_url}/client/projects/{project_id}" if base_url else f"/client/projects/{project_id}",
+        link_kind="portal",
+        already_existed=True,
+    )

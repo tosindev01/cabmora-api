@@ -133,3 +133,21 @@ class ProvisionAccount:
             reply_to=reply_to,
         )
         return ProvisionedAccount(user=user, invite_url=invite_url)
+
+    async def reissue_invite(
+        self,
+        user: User,
+        *,
+        reply_to: str | None = None,
+    ) -> str:
+        """Issue a fresh single-use invite link for an existing unactivated account and email it."""
+        record, token = InviteToken.issue(user.id)
+        await self._invites.add(record)
+        invite_url = self._invite_url(user.role, token)
+        await self._email.send_invite(
+            to=user.email,
+            first_name=user.first_name,
+            invite_url=invite_url,
+            reply_to=reply_to,
+        )
+        return invite_url
